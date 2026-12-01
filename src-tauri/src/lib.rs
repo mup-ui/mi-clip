@@ -355,7 +355,53 @@ fn platform_name() -> String {
     }
 }
 
+fn crash_log_path() -> std::path::PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return std::path::Path::new(&appdata).join("miclip").join("miclip-crash.log");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return std::path::Path::new(&home)
+            .join(".config")
+            .join("miclip")
+            .join("miclip-crash.log");
+    }
+    std::env::temp_dir().join("miclip-crash.log")
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let msg = match info.payload().downcast_ref::<&str>() {
+            Some(s) => (*s).to_string(),
+            None => match info.payload().downcast_ref::<String>() {
+                Some(s) => s.clone(),
+                None => "unknown panic payload".to_string(),
+            },
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = format!("[{}] panic in thread '{}' at {}: {}\n", secs, name, loc, msg);
+        eprintln!("miclip {}", entry.trim_end());
+        let path = crash_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+    }));
+}
+
 pub fn run() {
+    install_panic_hook();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -413,14 +459,15 @@ pub fn run() {
 
             build_tray(app.handle())?;
 
-            let window = app.get_webview_window("main").expect("main window");
-            let w = window.clone();
-            window.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    let _ = w.hide();
-                    api.prevent_close();
-                }
-            });
+            if let Some(window) = app.get_webview_window("main") {
+                let w = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        let _ = w.hide();
+                        api.prevent_close();
+                    }
+                });
+            }
 
             Ok(())
         })
@@ -450,9 +497,11 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let quit = MenuItem::with_id(app, "quit", "Quit miclip", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &clip, &toggle, &quit])?;
 
-    TrayIconBuilder::with_id("miclip-tray")
-        .icon(app.default_window_icon().expect("app icon").clone())
-        .tooltip("miclip")
+    let mut builder = TrayIconBuilder::with_id("miclip-tray").tooltip("miclip");
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder
         .menu(&menu)
         .on_menu_event(|app, event| {
             let state = app.state::<Arc<AppState>>();

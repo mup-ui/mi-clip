@@ -5,27 +5,18 @@ import zlib
 from PIL import Image, ImageDraw
 
 BASE = 512
-ACCENT = (255, 82, 110)
-BG = (23, 24, 30)
-FRAME = (235, 236, 242)
-
-
-def rounded_rect(draw, box, radius, **kw):
-    draw.rounded_rectangle(box, radius=radius, **kw)
+FG = (242, 242, 242)
+BG = (18, 18, 19)
 
 
 def make_icon(size: int) -> Image.Image:
     img = Image.new("RGBA", (BASE, BASE), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    rounded_rect(d, (16, 16, BASE - 16, BASE - 16), 96, fill=BG + (255,))
-    rounded_rect(d, (96, 128, BASE - 96, BASE - 120), 48, outline=FRAME + (255,), width=26)
-    rounded_rect(d, (140, 172, BASE - 140, 236), 24, fill=ACCENT + (255,))
-    for i in range(4):
-        x = 168 + i * 62
-        d.polygon([(x, 172), (x + 34, 172), (x + 20, 236), (x - 14, 236)], fill=BG + (255,))
-    cx, cy = 268, 344
-    d.ellipse((cx - 74, cy - 74, cx + 74, cy + 74), fill=ACCENT + (255,))
-    d.polygon([(cx + 40, cy - 44), (cx + 40, cy + 44), (cx + 128, cy)], fill=FRAME + (255,))
+    d.rectangle((0, 0, BASE, BASE), fill=BG + (255,))
+    d.rectangle((136, 150, 192, 362), fill=FG + (255,))
+    d.rectangle((320, 150, 376, 362), fill=FG + (255,))
+    d.polygon([(164, 150), (216, 150), (308, 330), (256, 330)], fill=FG + (255,))
+    d.polygon([(296, 150), (348, 150), (256, 330), (204, 330)], fill=FG + (255,))
     return img.resize((size, size), Image.LANCZOS)
 
 
