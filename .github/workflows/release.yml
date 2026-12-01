@@ -85,6 +85,7 @@ jobs:
           tar xf ffmpeg.tar.xz
           cd ffmpeg-7.1.1
           ./configure \
+            --prefix="$PWD/../ffmpeg-dist" \
             --disable-autodetect \
             --disable-network \
             --disable-doc \
@@ -106,7 +107,7 @@ jobs:
           make install
           cd ..
           mkdir -p src-tauri/resources/ffmpeg
-          cp /usr/local/bin/ffmpeg src-tauri/resources/ffmpeg/ffmpeg || cp ./ffmpeg-7.1.1/ffmpeg src-tauri/resources/ffmpeg/ffmpeg
+          cp ffmpeg-dist/bin/ffmpeg src-tauri/resources/ffmpeg/ffmpeg
 
       - name: Install frontend deps
         run: npm install
