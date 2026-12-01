@@ -57,35 +57,28 @@ jobs:
           path: dist/*
 
   build-macos:
-    strategy:
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            name: macos-arm64
-          - target: x86_64-apple-darwin
-            name: macos-intel
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
-      - name: Build ffmpeg from source
+      - name: Build x86_64 ffmpeg from source
         run: |
           brew install x264 pkg-config
           curl -L -o ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
           tar xf ffmpeg.tar.xz
           cd ffmpeg-7.1.1
           ./configure \
-            --prefix="$PWD/../ffmpeg-dist" \
+            --prefix="$PWD/../ffmpeg-x86-dist" \
             --disable-autodetect \
             --disable-network \
             --disable-doc \
@@ -105,26 +98,71 @@ jobs:
             --disable-shared --enable-static
           make -j$(sysctl -n hw.ncpu)
           make install
-          cd ..
+
+      - name: Build arm64 ffmpeg from source
+        run: |
+          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git x264-src
+          cd x264-src
+          CC="clang -arch arm64" ./configure \
+            --host=aarch64-apple-darwin \
+            --prefix="$PWD/../x264-arm-dist" \
+            --enable-static \
+            --disable-cli \
+            --disable-opencl
+          make -j$(sysctl -n hw.ncpu)
+          make install
+          cd ../ffmpeg-7.1.1
+          make distclean
+          PKG_CONFIG_PATH="$PWD/../x264-arm-dist/lib/pkgconfig" ./configure \
+            --prefix="$PWD/../ffmpeg-arm-dist" \
+            --enable-cross-compile \
+            --arch=arm64 \
+            --target-os=darwin \
+            --cc="clang -arch arm64" \
+            --cxx="clang++ -arch arm64" \
+            --extra-ldflags="-arch arm64" \
+            --disable-autodetect \
+            --disable-network \
+            --disable-doc \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --enable-gpl \
+            --enable-libx264 \
+            --enable-videotoolbox \
+            --enable-avfoundation \
+            --enable-encoder=libx264,aac,h264_videotoolbox \
+            --enable-decoder=h264,aac,pcm_f32le,pcm_s16le \
+            --enable-demuxer=concat,mov,wav \
+            --enable-muxer=mp4 \
+            --enable-protocol=file \
+            --enable-filter=amix,scale,format,aresample,aformat \
+            --enable-parser=h264,aac \
+            --disable-shared --enable-static
+          make -j$(sysctl -n hw.ncpu)
+          make install
+
+      - name: Merge universal ffmpeg
+        run: |
           mkdir -p src-tauri/resources/ffmpeg
-          cp ffmpeg-dist/bin/ffmpeg src-tauri/resources/ffmpeg/ffmpeg
+          lipo -create ffmpeg-x86-dist/bin/ffmpeg ffmpeg-arm-dist/bin/ffmpeg -output src-tauri/resources/ffmpeg/ffmpeg
+          lipo -info src-tauri/resources/ffmpeg/ffmpeg
 
       - name: Install frontend deps
         run: npm install
 
-      - name: Build app
-        run: npm run tauri build -- --target ${{ matrix.target }}
+      - name: Build universal app
+        run: npm run tauri build -- --target universal-apple-darwin
 
       - name: Collect artifacts
         run: |
           mkdir -p dist
-          cp src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg dist/ || true
-          cp src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz dist/ 2>/dev/null || true
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg dist/ || true
+          cp src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz dist/ 2>/dev/null || true
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: macos
           path: dist/*
 
   release:
