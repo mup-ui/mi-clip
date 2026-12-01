@@ -224,8 +224,7 @@ mod imp {
             let monitor_index = w
                 .current_monitor()
                 .ok()
-                .and_then(|m| m.id())
-                .ok()
+                .and_then(|m| m.id().ok())
                 .and_then(|id| {
                     all_monitors
                         .iter()
