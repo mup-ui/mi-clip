@@ -73,7 +73,7 @@ jobs:
 
       - name: Build x86_64 ffmpeg from source
         run: |
-          brew install x264 pkg-config
+          brew install x264 pkg-config nasm
           curl -L -o ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
           tar xf ffmpeg.tar.xz
           cd ffmpeg-7.1.1
