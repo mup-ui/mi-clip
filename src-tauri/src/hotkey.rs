@@ -1,0 +1,160 @@
+use std::str::FromStr;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+
+use crate::settings::{Settings, TriggerMode};
+
+const TAP_THRESHOLD_MS: u128 = 300;
+const POLL_MS: u64 = 10;
+
+pub enum HotkeyMsg {
+    Set(String, Sender<Result<(), String>>),
+}
+
+#[derive(Clone)]
+pub struct HotkeyHandle {
+    pub tx: Sender<HotkeyMsg>,
+}
+
+pub fn parse_hotkey(s: &str) -> Result<HotKey, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("hotkey is empty".into());
+    }
+    HotKey::from_str(trimmed).map_err(|_| format!("invalid hotkey: {}", s))
+}
+
+pub fn clip_duration_for_event(
+    settings: &Settings,
+    event_state: HotKeyState,
+    held_ms: u128,
+) -> Option<f64> {
+    match settings.trigger_mode {
+        TriggerMode::Tap => {
+            if event_state == HotKeyState::Pressed {
+                Some(settings.buffer_secs as f64)
+            } else {
+                None
+            }
+        }
+        TriggerMode::Hold => match event_state {
+            HotKeyState::Pressed => None,
+            HotKeyState::Released => {
+                if held_ms < TAP_THRESHOLD_MS {
+                    Some(settings.buffer_secs as f64)
+                } else {
+                    let total = settings.buffer_secs as f64 + held_ms as f64 / 1000.0;
+                    Some(total.min(settings.max_clip_secs as f64))
+                }
+            }
+        },
+    }
+}
+
+pub fn spawn_thread(
+    settings: Arc<Mutex<Settings>>,
+    on_clip: impl Fn(f64) + Send + 'static,
+) -> Result<HotkeyHandle, String> {
+    let initial = settings.lock().unwrap().clone();
+    let (tx, rx) = std::sync::mpsc::channel::<HotkeyMsg>();
+    let (stx, srx) = std::sync::mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = stx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let hotkey = match parse_hotkey(&initial.hotkey) {
+            Ok(hk) => match manager.register(hk) {
+                Ok(()) => {
+                    let _ = stx.send(Ok(()));
+                    hk
+                }
+                Err(e) => {
+                    let _ = stx.send(Err(e.to_string()));
+                    return;
+                }
+            },
+            Err(e) => {
+                let _ = stx.send(Err(e));
+                return;
+            }
+        };
+
+        let receiver = GlobalHotKeyEvent::receiver();
+        let mut current = hotkey;
+        let mut pressed_at: Option<Instant> = None;
+        loop {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    HotkeyMsg::Set(spec, reply) => {
+                        let result = parse_hotkey(&spec).and_then(|nk| {
+                            let _ = manager.unregister(current);
+                            match manager.register(nk) {
+                                Ok(()) => {
+                                    current = nk;
+                                    Ok(())
+                                }
+                                Err(e) => {
+                                    let _ = manager.register(current);
+                                    Err(e.to_string())
+                                }
+                            }
+                        });
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+            while let Ok(event) = receiver.try_recv() {
+                if event.id != current.id {
+                    continue;
+                }
+                match event.state {
+                    HotKeyState::Pressed => {
+                        pressed_at = Some(Instant::now());
+                        let snapshot = settings.lock().unwrap().clone();
+                        if let Some(dur) =
+                            clip_duration_for_event(&snapshot, HotKeyState::Pressed, 0)
+                        {
+                            on_clip(dur);
+                        }
+                    }
+                    HotKeyState::Released => {
+                        let held = pressed_at
+                            .take()
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(0);
+                        let snapshot = settings.lock().unwrap().clone();
+                        if let Some(dur) =
+                            clip_duration_for_event(&snapshot, HotKeyState::Released, held)
+                        {
+                            on_clip(dur);
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(POLL_MS));
+        }
+    });
+    srx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "hotkey thread did not start".to_string())??;
+    Ok(HotkeyHandle { tx })
+}
+
+pub fn set_hotkey(handle: &HotkeyHandle, spec: &str) -> Result<(), String> {
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    handle
+        .tx
+        .send(HotkeyMsg::Set(spec.to_string(), rtx))
+        .map_err(|_| "hotkey thread stopped".to_string())?;
+    rrx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "hotkey thread did not reply".to_string())?
+}
