@@ -73,11 +73,24 @@ impl Recorder {
 
     pub fn ensure_running(&mut self, settings: &Settings, target: &CaptureTarget) -> Result<(), String> {
         let fp = ffmpeg::video_fingerprint(settings, target);
-        if self.child.is_some() && fp == self.fingerprint {
-            return Ok(());
-        }
         if self.child.is_some() {
-            self.stop();
+            let exited = self
+                .child
+                .as_mut()
+                .map(|c| c.try_wait().ok().flatten().is_some())
+                .unwrap_or(false);
+            if exited {
+                if let Some(mut c) = self.child.take() {
+                    let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                    crate::diag::log(&format!("ffmpeg exited early with code {}, restarting", code));
+                }
+                self.started_at = None;
+                self.fingerprint.clear();
+            } else if fp == self.fingerprint {
+                return Ok(());
+            } else {
+                self.stop();
+            }
         }
         self.start(settings, target, &fp)?;
         self.fingerprint = fp;
@@ -102,6 +115,8 @@ impl Recorder {
         ];
         args.extend(ffmpeg::video_input_args(settings, target));
         args.extend(ffmpeg::encoder_args(&self.ffmpeg, settings));
+        args.push("-threads".into());
+        args.push("3".into());
         args.extend(ffmpeg::segment_args(settings, &self.seg_dir));
 
         let mut cmd = Command::new(&self.ffmpeg);
@@ -111,11 +126,14 @@ impl Recorder {
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
         let mut child = cmd.spawn().map_err(|e| format!("ffmpeg spawn: {}", e))?;
+        crate::diag::log("ffmpeg buffer recorder started");
         let stderr = child.stderr.take();
         if let Some(mut s) = stderr {
             std::thread::spawn(move || {

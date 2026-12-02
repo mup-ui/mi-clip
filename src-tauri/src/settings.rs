@@ -89,7 +89,7 @@ impl Default for Settings {
             preset: "veryfast".to_string(),
             scale_percent: 100,
             draw_mouse: true,
-            hardware_encode: false,
+            hardware_encode: true,
             system_audio: true,
             mic_audio: false,
             mic_device: String::new(),

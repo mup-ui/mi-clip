@@ -1,5 +1,6 @@
 mod apps;
 mod audio;
+mod diag;
 mod ffmpeg;
 mod hotkey;
 mod recorder;
@@ -159,6 +160,7 @@ fn buffer_loop(app: AppHandle) {
         }
         let target = desired_target(&settings, &state.fg.lock().unwrap());
         if let Err(e) = rec.ensure_running(&settings, &target) {
+            diag::log(&format!("recorder error: {}", e));
             rec.last_error = Some(e);
         } else {
             rec.last_error = None;
@@ -356,16 +358,17 @@ fn platform_name() -> String {
 }
 
 fn crash_log_path() -> std::path::PathBuf {
+    diag_dir().join("miclip-crash.log")
+}
+
+fn diag_dir() -> std::path::PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        return std::path::Path::new(&appdata).join("miclip").join("miclip-crash.log");
+        return std::path::Path::new(&appdata).join("miclip");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return std::path::Path::new(&home)
-            .join(".config")
-            .join("miclip")
-            .join("miclip-crash.log");
+        return std::path::Path::new(&home).join(".config").join("miclip");
     }
-    std::env::temp_dir().join("miclip-crash.log")
+    std::env::temp_dir().join("miclip")
 }
 
 fn install_panic_hook() {
@@ -402,6 +405,8 @@ fn install_panic_hook() {
 
 pub fn run() {
     install_panic_hook();
+    diag::set_path(diag_dir().join("miclip.log"));
+    diag::log("starting miclip");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -429,11 +434,15 @@ pub fn run() {
             app.manage(state.clone());
 
             if let Some(ffmpeg_path) = ffmpeg::resolve(&settings, resource_dir.as_deref()) {
+                diag::log(&format!("ffmpeg found: {}", ffmpeg_path.display()));
                 *state.recorder.lock().unwrap() = Recorder::new(ffmpeg_path.clone());
                 *state.ffmpeg.lock().unwrap() = Some(ffmpeg_path);
+            } else {
+                diag::log("ffmpeg not found");
             }
 
             state.audio.lock().unwrap().apply(&settings);
+            diag::log("audio engine started");
 
             {
                 let app2 = app.handle().clone();
@@ -443,8 +452,12 @@ pub fn run() {
                 }) {
                     Ok(handle) => {
                         *state.hotkey.lock().unwrap() = Some(handle);
+                        diag::log("hotkey registered");
                     }
-                    Err(e) => eprintln!("hotkey register failed: {}", e),
+                    Err(e) => {
+                        diag::log(&format!("hotkey register failed: {}", e));
+                        eprintln!("hotkey register failed: {}", e);
+                    }
                 }
             }
 
@@ -458,6 +471,7 @@ pub fn run() {
             }
 
             build_tray(app.handle())?;
+            diag::log("setup complete");
 
             if let Some(window) = app.get_webview_window("main") {
                 let w = window.clone();
