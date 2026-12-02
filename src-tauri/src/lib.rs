@@ -116,10 +116,23 @@ pub fn perform_clip(app: &AppHandle, dur_requested: f64) -> Result<String, Strin
     let save_dir = PathBuf::from(&settings.save_dir);
     recorder::ensure_save_dir(&save_dir)?;
     let base = settings.clip_name(&app_name, 0);
-    let out = {
+    let (ffmpeg_path, segments) = {
         let rec = state.recorder.lock().unwrap();
-        rec.save_clip(&settings, dur, &wavs, &save_dir, &base, &app_name)?
+        let segments = rec.closed_segments();
+        match state.ffmpeg.lock().unwrap().clone() {
+            Some(path) => (path, segments),
+            None => return Err("ffmpeg not found".to_string()),
+        }
     };
+    let out = recorder::encode_clip(
+        &ffmpeg_path,
+        &segments,
+        &settings,
+        dur,
+        &wavs,
+        &save_dir,
+        &base,
+    )?;
     let _ = std::fs::remove_dir_all(&tmp);
 
     if settings.sound_enabled {
@@ -471,9 +484,38 @@ pub fn run() {
             }
 
             build_tray(app.handle())?;
-            diag::log("setup complete");
 
-            if let Some(window) = app.get_webview_window("main") {
+            let first_run = !settings.first_run_done;
+            let disable_gpu = settings.disable_gpu;
+            let mut win_builder = tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("miclip")
+            .inner_size(900.0, 640.0)
+            .min_inner_size(760.0, 560.0)
+            .center()
+            .visible(false);
+            if disable_gpu {
+                win_builder = win_builder.additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu",
+                );
+            }
+            let app_for_load = app.handle().clone();
+            win_builder = win_builder.on_page_load(move |_webview, payload| {
+                if payload.event() == tauri::webview::PageLoadEvent::Finished && first_run {
+                    if let Some(w) = app_for_load.get_webview_window("main") {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                    diag::log("shown: first run");
+                }
+            });
+            let window = win_builder.build()?;
+            diag::log("window created");
+
+            {
                 let w = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -483,6 +525,7 @@ pub fn run() {
                 });
             }
 
+            diag::log("setup complete");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -528,7 +571,10 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "clip" => {
                     let settings = state.settings.lock().unwrap().clone();
-                    let _ = perform_clip(app, settings.buffer_secs as f64);
+                    let app2 = app.clone();
+                    std::thread::spawn(move || {
+                        let _ = perform_clip(&app2, settings.buffer_secs as f64);
+                    });
                 }
                 "toggle" => {
                     let enabled = {
@@ -545,6 +591,19 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     app.exit(0);
                 }
                 _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(w) = tray.app_handle().get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
             }
         })
         .build(app)?;

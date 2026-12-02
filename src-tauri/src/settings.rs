@@ -67,6 +67,11 @@ pub struct Settings {
     pub segment_secs: u32,
     pub ffmpeg_path: String,
     pub buffer_enabled: bool,
+    pub theme: String,
+    pub accent: String,
+    pub reduce_motion: bool,
+    pub disable_gpu: bool,
+    pub first_run_done: bool,
 }
 
 impl Default for Settings {
@@ -103,6 +108,11 @@ impl Default for Settings {
             segment_secs: 2,
             ffmpeg_path: String::new(),
             buffer_enabled: true,
+            theme: "dark".to_string(),
+            accent: "red".to_string(),
+            reduce_motion: false,
+            disable_gpu: false,
+            first_run_done: false,
         }
     }
 }

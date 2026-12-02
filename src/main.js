@@ -8,6 +8,8 @@ let dirty = false;
 let devices = { inputs: [], outputs: [], platform: "" };
 let monitors = [];
 let windows = [];
+let listeningHotkey = false;
+let systemDark = window.matchMedia("(prefers-color-scheme: dark)");
 
 const $ = (id) => document.getElementById(id);
 
@@ -20,7 +22,7 @@ const fields = {
   monitor_index: { el: "monitor", type: "num" },
   specific_window_title: { el: "window", type: "str" },
   fps: { el: "fps", type: "num" },
-  crf: { el: "quality", type: "num", invert: true },
+  crf: { el: "quality", type: "num" },
   scale_percent: { el: "scale", type: "num" },
   draw_mouse: { el: "mouse", type: "bool" },
   hardware_encode: { el: "hw", type: "bool" },
@@ -40,6 +42,8 @@ const fields = {
   precise_trim: { el: "precise", type: "bool" },
   segment_secs: { el: "segment", type: "num" },
   ffmpeg_path: { el: "ffmpeg", type: "str" },
+  reduce_motion: { el: "reduce-motion", type: "bool" },
+  disable_gpu: { el: "disable-gpu", type: "bool" },
 };
 
 function toast(msg, path, isError) {
@@ -64,7 +68,6 @@ function toast(msg, path, isError) {
 function markDirty() {
   if (!settings) return;
   dirty = true;
-  $("dirty").classList.remove("hidden");
   $("save").disabled = false;
 }
 
@@ -74,7 +77,6 @@ function setField(key, value) {
   const el = $(f.el);
   if (f.type === "bool") el.checked = !!value;
   else if (f.type === "pct") el.value = Math.round(value * 100);
-  else if (f.type === "num" && f.invert) el.value = value;
   else el.value = value ?? "";
 }
 
@@ -87,8 +89,45 @@ function readField(key) {
   return el.value.trim();
 }
 
+function prettyHotkey(spec) {
+  return (spec || "")
+    .split("+")
+    .map((t) => {
+      if (t.startsWith("Key") && t.length === 4) return t.slice(3);
+      if (t.startsWith("Digit") && t.length === 6) return t.slice(5);
+      return t;
+    })
+    .join(" + ")
+    .toUpperCase();
+}
+
+function resolvedTheme() {
+  const mode = settings?.theme || "dark";
+  if (mode === "system") return systemDark.matches ? "dark" : "light";
+  return mode;
+}
+
+function applyAppearance() {
+  const resolved = resolvedTheme();
+  document.body.dataset.theme = resolved;
+  document.body.dataset.mode = resolved;
+  document.body.dataset.accent = settings?.accent || "red";
+  document.body.classList.toggle("reduce-motion", !!settings?.reduce_motion);
+
+  const segVal = settings?.theme || "dark";
+  document.querySelectorAll("#theme-seg button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.themeVal === segVal);
+  });
+  document.querySelectorAll("#accent-swatches .swatch").forEach((s) => {
+    s.classList.toggle("active", s.dataset.accent === settings?.accent);
+  });
+}
+
 function fillForm() {
   for (const key of Object.keys(fields)) setField(key, settings[key]);
+  applyAppearance();
+  $("hotkey-label").textContent = prettyHotkey(settings.hotkey);
+  $("welcome-hotkey").textContent = prettyHotkey(settings.hotkey);
   updateCaptureRows();
   updateAudioRows();
   updateVolumeLabel();
@@ -201,6 +240,7 @@ function renderWatchList() {
     return;
   }
   const seen = new Set();
+  let i = 0;
   windows.forEach((w) => {
     const key = w.app.toLowerCase();
     if (!w.app || seen.has(key)) return;
@@ -208,6 +248,8 @@ function renderWatchList() {
     const watched = settings.watched_apps.find((a) => a.name.toLowerCase() === key);
     const row = document.createElement("label");
     row.className = "app-row";
+    row.style.animationDelay = Math.min(i * 30, 240) + "ms";
+    i++;
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.checked = !!watched?.focus_capture;
@@ -238,31 +280,67 @@ async function refreshStatus() {
     const s = await invoke("get_status");
     const dot = $("status-dot");
     dot.classList.remove("warn", "err");
+    dot.classList.toggle("live", s.buffering);
+    let text;
     if (!s.ffmpeg_found) {
       dot.classList.add("err");
-      $("foot-status").textContent = "ffmpeg not found, install it or set the path";
+      text = "ffmpeg not found";
     } else if (s.error) {
       dot.classList.add("warn");
-      $("foot-status").textContent = s.error;
+      text = s.error;
     } else if (s.buffering) {
-      $("foot-status").textContent =
-        `buffering ${Math.round(s.available_secs)}s, ${s.current_app || "no app"} focused`;
+      text = `ready, ${Math.round(s.available_secs)}s buffered`;
     } else if (settings && !settings.buffer_enabled) {
-      $("foot-status").textContent = "buffer paused";
+      text = "buffer paused";
       dot.classList.add("warn");
     } else {
-      $("foot-status").textContent = "starting buffer";
+      text = "starting buffer";
     }
+    if (s.current_app && !s.error && s.ffmpeg_found) text += ` | ${s.current_app}`;
+    $("status-text").textContent = text;
     $("ffmpeg-hint").textContent = s.ffmpeg_found
       ? ""
       : "ffmpeg was not found. Bundle it with a release build or install ffmpeg.";
-    if (settings) {
-      const on = settings.buffer_enabled;
-      if ($("buffer-toggle").textContent !== (on ? "Recording" : "Paused")) updateBufferToggle();
-    }
   } catch (e) {
-    $("foot-status").textContent = String(e);
+    $("status-text").textContent = String(e);
   }
+}
+
+function startHotkeyCapture() {
+  if (listeningHotkey) return;
+  listeningHotkey = true;
+  $("hotkey-box").classList.add("listening");
+  $("hotkey-label").textContent = "press keys";
+}
+
+function stopHotkeyCapture(cancelled) {
+  listeningHotkey = false;
+  $("hotkey-box").classList.remove("listening");
+  if (cancelled) {
+    $("hotkey-label").textContent = prettyHotkey($("hotkey").value || settings.hotkey);
+  }
+}
+
+function hotkeyFromEvent(e) {
+  const parts = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.altKey) parts.push("Alt");
+  if (e.metaKey) parts.push("Super");
+  const mods = ["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"];
+  if (mods.includes(e.code)) return null;
+  if (e.code.startsWith("Key") || e.code.startsWith("Digit") ||
+      e.code.startsWith("F") || ["Space", "Tab", "Backquote", "Minus", "Equal",
+      "BracketLeft", "BracketRight", "Semicolon", "Quote", "Comma", "Period",
+      "Slash", "Backslash", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) {
+    parts.push(e.code);
+  } else if (/^[A-Z0-9]$/.test(e.key.toUpperCase()) && e.key.length === 1) {
+    const up = e.key.toUpperCase();
+    parts.push(/[0-9]/.test(up) ? "Digit" + up : "Key" + up);
+  } else {
+    return null;
+  }
+  return parts.join("+");
 }
 
 function wireEvents() {
@@ -271,9 +349,59 @@ function wireEvents() {
       document.querySelectorAll(".nav").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
-      $("pane-" + btn.dataset.pane).classList.add("active");
+      const pane = $("pane-" + btn.dataset.pane);
+      pane.classList.add("active");
+      pane.querySelectorAll(".card").forEach((c) => {
+        c.style.animation = "none";
+        void c.offsetHeight;
+        c.style.animation = "";
+      });
     });
   });
+
+  $("theme-btn").addEventListener("click", () => {
+    const next = resolvedTheme() === "dark" ? "light" : "dark";
+    settings.theme = next;
+    applyAppearance();
+    markDirty();
+  });
+
+  document.querySelectorAll("#theme-seg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      settings.theme = btn.dataset.themeVal;
+      applyAppearance();
+      markDirty();
+    });
+  });
+
+  document.querySelectorAll("#accent-swatches .swatch").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      settings.accent = btn.dataset.accent;
+      applyAppearance();
+      markDirty();
+    });
+  });
+
+  $("hotkey-box").addEventListener("click", () => {
+    if (listeningHotkey) stopHotkeyCapture(true);
+    else startHotkeyCapture();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (!listeningHotkey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.code === "Escape") {
+      stopHotkeyCapture(true);
+      return;
+    }
+    const spec = hotkeyFromEvent(e);
+    if (!spec) return;
+    $("hotkey").value = spec;
+    $("hotkey-label").textContent = prettyHotkey(spec);
+    stopHotkeyCapture(false);
+    markDirty();
+  }, true);
 
   for (const key of Object.keys(fields)) {
     const f = fields[key];
@@ -284,6 +412,10 @@ function wireEvents() {
       if (key === "crf") updateQualityLabel();
       if (key === "capture_mode") updateCaptureRows();
       if (key === "mic_audio" || key === "system_audio") updateAudioRows();
+      if (key === "hotkey") {
+        $("hotkey-label").textContent = prettyHotkey(el.value);
+        $("welcome-hotkey").textContent = prettyHotkey(el.value);
+      }
       markDirty();
     });
   }
@@ -293,8 +425,8 @@ function wireEvents() {
     try {
       await invoke("set_settings", { settings });
       dirty = false;
-      $("dirty").classList.add("hidden");
       $("save").disabled = true;
+      applyAppearance();
       toast("Settings saved");
     } catch (e) {
       toast(String(e), null, true);
@@ -358,15 +490,32 @@ function wireEvents() {
     windows = await invoke("list_windows");
     renderWatchList();
   });
+
+  $("welcome-done").addEventListener("click", async () => {
+    $("welcome").classList.add("hidden");
+    settings.first_run_done = true;
+    try {
+      await invoke("set_settings", { settings });
+      $("save").disabled = true;
+      dirty = false;
+    } catch (e) {
+      toast(String(e), null, true);
+    }
+  });
+
+  systemDark.addEventListener("change", () => {
+    if (settings?.theme === "system") applyAppearance();
+  });
 }
 
 async function main() {
   settings = await invoke("get_settings");
+  applyAppearance();
   await loadLists();
   fillForm();
   wireEvents();
   await refreshStatus();
-  setInterval(refreshStatus, 2000);
+  setInterval(refreshStatus, 3000);
 
   await listen("clip-saved", (e) => {
     toast("Clip saved", e.payload.path);
@@ -378,6 +527,11 @@ async function main() {
       renderWatchList();
     }
   });
+
+  if (!settings.first_run_done) {
+    $("welcome").classList.remove("hidden");
+  }
+  $("app").classList.remove("hidden");
 }
 
 main().catch((e) => toast(String(e), null, true));

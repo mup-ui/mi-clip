@@ -161,7 +161,7 @@ impl Recorder {
         self.started_at = None;
     }
 
-    fn closed_segments(&self) -> Vec<PathBuf> {
+    pub fn closed_segments(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&self.seg_dir)
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
@@ -180,18 +180,22 @@ impl Recorder {
         files
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_clip(
-        &self,
-        settings: &Settings,
-        dur_secs: f64,
-        audio_wavs: &[PathBuf],
-        save_dir: &Path,
-        base_name: &str,
-        app_name: &str,
-    ) -> Result<PathBuf, String> {
-        let segments = self.closed_segments();
-        if segments.is_empty() {
+    pub fn segments_ready(&self) -> bool {
+        !self.closed_segments().is_empty()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_clip(
+    ffmpeg: &Path,
+    segments: &[PathBuf],
+    settings: &Settings,
+    dur_secs: f64,
+    audio_wavs: &[PathBuf],
+    save_dir: &Path,
+    base_name: &str,
+) -> Result<PathBuf, String> {
+    if segments.is_empty() {
             return Err("no buffered video yet".into());
         }
         let seg = settings.segment_secs.max(1) as f64;
@@ -204,7 +208,7 @@ impl Recorder {
 
         let list_path = tmp.join("list.txt");
         let mut list = String::new();
-        for s in &segments {
+        for s in segments {
             list.push_str(&format!("file '{}'\n", s.to_string_lossy().replace('\'', "'\\''")));
         }
         std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
@@ -264,7 +268,7 @@ impl Recorder {
             }
         }
         if settings.precise_trim {
-            args.extend(ffmpeg::encoder_args(&self.ffmpeg, settings));
+            args.extend(ffmpeg::encoder_args(ffmpeg, settings));
         } else {
             args.push("-c:v".into());
             args.push("copy".into());
@@ -276,7 +280,7 @@ impl Recorder {
         args.push("+faststart".into());
         args.push(out_path.to_string_lossy().into_owned());
 
-        let mut cmd = Command::new(&self.ffmpeg);
+        let mut cmd = Command::new(ffmpeg);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -291,9 +295,7 @@ impl Recorder {
             let err = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").to_string();
             return Err(format!("clip encode failed: {}", err));
         }
-        let _ = app_name;
-        Ok(out_path)
-    }
+    Ok(out_path)
 }
 
 fn unique_name(dir: &Path, base: &str) -> String {

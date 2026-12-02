@@ -20,12 +20,32 @@ pub struct HotkeyHandle {
     pub tx: Sender<HotkeyMsg>,
 }
 
+fn normalize_token(tok: &str) -> String {
+    let t = tok.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() == 1 {
+        let c = chars[0];
+        if c.is_ascii_alphabetic() {
+            return format!("Key{}", c.to_ascii_uppercase());
+        }
+        if c.is_ascii_digit() {
+            return format!("Digit{}", c);
+        }
+    }
+    t.to_string()
+}
+
 pub fn parse_hotkey(s: &str) -> Result<HotKey, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err("hotkey is empty".into());
     }
-    HotKey::from_str(trimmed).map_err(|_| format!("invalid hotkey: {}", s))
+    let spec = trimmed
+        .split('+')
+        .map(normalize_token)
+        .collect::<Vec<_>>()
+        .join("+");
+    HotKey::from_str(&spec).map_err(|_| format!("invalid hotkey: {}", s))
 }
 
 pub fn clip_duration_for_event(

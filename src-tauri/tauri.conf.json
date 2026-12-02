@@ -1,31 +1,24 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "miclip",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "identifier": "app.miclip.desktop",
   "build": {
     "frontendDist": "../src"
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "title": "miclip",
-        "width": 780,
-        "height": 600,
-        "minWidth": 680,
-        "minHeight": 480,
-        "center": true,
-        "resizable": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "dmg"],
+    "targets": [
+      "nsis",
+      "dmg"
+    ],
     "category": "Video",
     "shortDescription": "Lightweight replay clipping",
     "longDescription": "miclip keeps a rolling buffer of your screen and saves a clip of the last N seconds when you press the clip hotkey.",
@@ -36,7 +29,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": ["resources/chime.wav", "resources/ffmpeg/*"],
+    "resources": [
+      "resources/chime.wav",
+      "resources/ffmpeg/*"
+    ],
     "windows": {
       "nsis": {
         "installMode": "perMachine"
