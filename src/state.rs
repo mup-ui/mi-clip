@@ -67,9 +67,22 @@ pub fn audio_devices() -> AudioDevices {
         })
         .unwrap_or_default()
     }
+    let mut inputs = names(host.input_devices());
+    let mut outputs = names(host.output_devices());
+    // right after boot or when an audio driver just changed the first
+    // enumeration can come back empty, so give it one more shot
+    if inputs.is_empty() || outputs.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if inputs.is_empty() {
+            inputs = names(host.input_devices());
+        }
+        if outputs.is_empty() {
+            outputs = names(host.output_devices());
+        }
+    }
     AudioDevices {
-        inputs: names(host.input_devices()),
-        outputs: names(host.output_devices()),
+        inputs,
+        outputs,
         platform: platform_name(),
     }
 }

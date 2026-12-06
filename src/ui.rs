@@ -65,9 +65,14 @@ pub struct MiclipApp {
     toasts: Vec<Toast>,
     capturing_hotkey: bool,
     show_welcome: bool,
-    lists: Option<Lists>,
-    lists_rx: Receiver<Lists>,
+    lists: Option<Arc<Lists>>,
+    lists_rx: Receiver<Arc<Lists>>,
     lists_loading: bool,
+    lists_retries: u32,
+    lists_retry_at: Option<Instant>,
+    cached_status: StatusInfo,
+    status_at: Instant,
+    visible: bool,
     recents: Vec<PathBuf>,
     recents_scanned: Instant,
     theme_applied: String,
@@ -92,6 +97,7 @@ impl MiclipApp {
     ) -> Self {
         let settings = state.settings.lock().unwrap().clone();
         let reduce = settings.reduce_motion;
+        let first_status = state::status(&state);
         let (lists_tx, lists_rx) = std::sync::mpsc::channel();
         spawn_lists_load(lists_tx);
         let mut app = Self {
@@ -107,6 +113,11 @@ impl MiclipApp {
             lists: None,
             lists_rx,
             lists_loading: true,
+            lists_retries: 0,
+            lists_retry_at: None,
+            cached_status: first_status,
+            status_at: Instant::now(),
+            visible: first_run,
             recents: Vec::new(),
             recents_scanned: Instant::now() - Duration::from_secs(60),
             theme_applied: String::new(),
@@ -153,8 +164,27 @@ impl MiclipApp {
 
     fn poll_lists(&mut self) {
         if let Ok(l) = self.lists_rx.try_recv() {
-            self.lists = Some(l);
-            self.lists_loading = false;
+            // device enumeration can come back empty right after boot or a
+            // driver change, retry a couple of times before giving up
+            if (l.audio.inputs.is_empty() || l.audio.outputs.is_empty())
+                && self.lists_retries < 2
+            {
+                self.lists_retries += 1;
+                self.lists_retry_at = Some(Instant::now() + Duration::from_secs(3));
+            } else {
+                self.lists_loading = false;
+                self.lists_retries = 0;
+                self.lists_retry_at = None;
+                self.lists = Some(l);
+            }
+        }
+        if let Some(at) = self.lists_retry_at {
+            if Instant::now() >= at {
+                self.lists_retry_at = None;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.lists_rx = rx;
+                spawn_lists_load(tx);
+            }
         }
     }
 
@@ -169,10 +199,12 @@ impl MiclipApp {
         while let Some(msg) = crate::tray::poll() {
             match msg {
                 TrayMsg::LeftClick => {
+                    self.visible = true;
                     Self::show_window(ctx);
                 }
                 TrayMsg::MenuId(id) => {
                     if id == show_id {
+                        self.visible = true;
                         Self::show_window(ctx);
                     } else if id == clip_id {
                         self.clip_now();
@@ -276,10 +308,6 @@ impl MiclipApp {
                 _ => {}
             }
         }
-    }
-
-    fn status(&self) -> StatusInfo {
-        state::status(&self.state)
     }
 
     fn scan_recents(&mut self) {
@@ -448,7 +476,14 @@ impl eframe::App for MiclipApp {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.visible = false;
             diag_log("window hidden to tray");
+        }
+
+        // status is only shown in the topbar, no reason to grab it every frame
+        if self.visible && self.status_at.elapsed() >= Duration::from_secs(1) {
+            self.status_at = Instant::now();
+            self.cached_status = state::status(&self.state);
         }
 
         self.scan_recents();
@@ -458,7 +493,7 @@ impl eframe::App for MiclipApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("miclip").strong().size(15.0));
                 ui.separator();
-                let st = self.status();
+                let st = self.cached_status.clone();
                 let (color, text) = if !st.ffmpeg_found {
                     (Color32::from_rgb(229, 72, 77), "ffmpeg not found".to_string())
                 } else if let Some(e) = &st.error {
@@ -526,7 +561,12 @@ impl eframe::App for MiclipApp {
         }
 
         self.toasts_ui(ctx);
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if self.visible {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else {
+            // window is in the tray, no reason to wake up this often
+            ctx.request_repaint_after(Duration::from_millis(2000));
+        }
     }
 }
 
@@ -534,14 +574,14 @@ fn diag_log(msg: &str) {
     crate::diag::log(msg);
 }
 
-fn spawn_lists_load(tx: std::sync::mpsc::Sender<Lists>) {
+fn spawn_lists_load(tx: std::sync::mpsc::Sender<Arc<Lists>>) {
     std::thread::spawn(move || {
         let lists = Lists {
             monitors: crate::apps::monitors(),
             windows: crate::apps::windows_list(),
             audio: state::audio_devices(),
         };
-        let _ = tx.send(lists);
+        let _ = tx.send(Arc::new(lists));
     });
 }
 
@@ -636,7 +676,11 @@ impl MiclipApp {
                 }
             }
             if ui.button("Open").clicked() {
-                let _ = open::that(&self.edit.save_dir);
+                let dir = std::path::PathBuf::from(&self.edit.save_dir);
+                std::thread::spawn(move || {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = open::that(&dir);
+                });
             }
         });
         row(ui, "", |ui| {
@@ -674,7 +718,7 @@ impl MiclipApp {
 
     fn capture_ui(&mut self, ui: &mut Ui) {
         let lists = self.lists();
-        let lists_ref = lists.as_ref();
+        let lists_ref = lists.as_deref();
         section(ui, "Source");
         row(ui, "Capture", |ui| {
             egui::ComboBox::from_id_salt("capture-mode")
@@ -797,8 +841,17 @@ impl MiclipApp {
 
     fn audio_ui(&mut self, ui: &mut Ui) {
         let lists = self.lists();
-        let lists_ref = lists.as_ref();
+        let lists_ref = lists.as_deref();
         section(ui, "Sources");
+        row(ui, "", |ui| {
+            if ui.button("Refresh devices").clicked() {
+                self.lists = None;
+                self.request_lists();
+            }
+            if self.lists_loading {
+                ui.label(RichText::new("scanning devices...").weak().small());
+            }
+        });
         row(ui, "System sound", |ui| {
             if ui.checkbox(&mut self.edit.system_audio, "").changed() {
                 self.dirty = true;
@@ -1018,7 +1071,7 @@ impl MiclipApp {
 
     fn apps_ui(&mut self, ui: &mut Ui) {
         let lists = self.lists();
-        let lists_ref = lists.as_ref();
+        let lists_ref = lists.as_deref();
         section(ui, "Watched apps");
         ui.label(
             RichText::new("Tick an app to focus the clip on its window while you are using it.")
@@ -1114,7 +1167,11 @@ impl MiclipApp {
         section(ui, "Folder");
         row(ui, "Clips are saved to", |ui| {
             if ui.button("Open folder").clicked() {
-                let _ = open::that(&self.edit.save_dir);
+                let dir = std::path::PathBuf::from(&self.edit.save_dir);
+                std::thread::spawn(move || {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = open::that(&dir);
+                });
             }
         });
     }
@@ -1173,7 +1230,7 @@ impl MiclipApp {
                 self.dirty = true;
             }
         });
-        let st = self.status();
+        let st = self.cached_status.clone();
         if !st.ffmpeg_found {
             ui.label(
                 RichText::new("ffmpeg was not found. Bundle it with a release build or install ffmpeg.")
@@ -1183,7 +1240,7 @@ impl MiclipApp {
         }
     }
 
-    fn lists(&mut self) -> Option<Lists> {
+    fn lists(&mut self) -> Option<Arc<Lists>> {
         if self.lists.is_none() {
             self.request_lists();
         }
@@ -1195,6 +1252,8 @@ impl MiclipApp {
             return;
         }
         self.lists_loading = true;
+        self.lists_retries = 0;
+        self.lists_retry_at = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.lists_rx = rx;
         spawn_lists_load(tx);
