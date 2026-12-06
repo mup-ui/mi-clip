@@ -130,8 +130,12 @@ impl AudioEngine {
             }
         }
         #[cfg(windows)]
-        if !settings.app_audio_process.is_empty() {
-            self.spawn_windows_loopback(None, "app", cap_secs, Some(settings.app_audio_process.clone()));
+        for app in &settings.app_audio_processes {
+            let app = app.trim();
+            if app.is_empty() {
+                continue;
+            }
+            self.spawn_windows_loopback(None, "app", cap_secs, Some(app.to_string()));
         }
     }
 
@@ -240,6 +244,7 @@ fn mic_capture_loop(
             Ok(()) => break,
             Err(e) => {
                 eprintln!("mic capture error: {}", e);
+                crate::diag::log(&format!("mic capture error: {}", e));
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -270,7 +275,7 @@ fn run_mic(
                     .unwrap_or(false)
             })
     }
-    .ok_or_else(|| "no input device found".to_string())?;
+    .ok_or_else(|| format!("mic '{}' not found", if device_name.is_empty() { "default" } else { device_name }))?;
 
     let config = device.default_input_config().map_err(|e| e.to_string())?;
     let rate = config.sample_rate();
@@ -312,7 +317,11 @@ fn run_mic(
     }
     .map_err(|e| e.to_string())?;
 
-    stream.play().map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| {
+        crate::diag::log(&format!("mic stream failed to start: {}", e));
+        e.to_string()
+    })?;
+    crate::diag::log(&format!("mic stream running: {} Hz, {} ch", rate, channels));
 
     let mut streams = Vec::new();
     streams.push(stream);

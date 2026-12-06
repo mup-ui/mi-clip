@@ -1,8 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::settings::Settings;
+
+// ddagrab (Desktop Duplication API) is the preferred capture on windows:
+// no GDI screen grabs, so no mouse flicker and much less cpu. if a machine
+// cannot do it we flip this off and quietly go back to gdigrab.
+static DDAGRAB_OK: AtomicBool = AtomicBool::new(true);
+
+pub fn ddagrab_ok() -> bool {
+    cfg!(windows) && DDAGRAB_OK.load(Ordering::SeqCst)
+}
+
+pub fn disable_ddagrab() {
+    DDAGRAB_OK.store(false, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureTarget {
@@ -21,7 +35,7 @@ impl CaptureTarget {
 
 pub fn video_fingerprint(settings: &Settings, target: &CaptureTarget) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         target.key(),
         settings.fps,
         settings.crf,
@@ -29,7 +43,8 @@ pub fn video_fingerprint(settings: &Settings, target: &CaptureTarget) -> String 
         settings.scale_percent,
         settings.draw_mouse,
         settings.hardware_encode,
-        cfg!(target_os = "macos")
+        cfg!(target_os = "macos"),
+        ddagrab_ok()
     )
 }
 
@@ -132,6 +147,9 @@ pub fn encoder_args(ffmpeg: &Path, settings: &Settings) -> Vec<String> {
         settings.preset.clone(),
         "-crf".into(),
         settings.crf.to_string(),
+        // keep the encoder lean, a big lookahead eats ram for no gain here
+        "-x264-params".into(),
+        "rc-lookahead=10".into(),
         "-pix_fmt".into(),
         "yuv420p".into(),
     ]
@@ -173,32 +191,52 @@ pub fn avfoundation_screen_indices(ffmpeg: &Path) -> Vec<(usize, String)> {
 
 pub fn video_input_args(settings: &Settings, target: &CaptureTarget) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    let mut filters: Vec<String> = Vec::new();
     let fps = settings.fps.to_string();
     if cfg!(windows) {
-        args.push("-f".into());
-        args.push("gdigrab".into());
-        args.push("-framerate".into());
-        args.push(fps);
-        args.push("-draw_mouse".into());
-        args.push(if settings.draw_mouse { "1" } else { "0" }.into());
-        match target {
-            CaptureTarget::Monitor { index } => {
-                if let Some(m) = crate::apps::monitors().get(*index) {
-                    if m.x != 0 || m.y != 0 {
-                        args.push("-offset_x".into());
-                        args.push(m.x.to_string());
-                        args.push("-offset_y".into());
-                        args.push(m.y.to_string());
+        if matches!(target, CaptureTarget::Monitor { .. }) && ddagrab_ok() {
+            // desktop duplication: captures straight on the gpu, no flicker
+            let idx = match target {
+                CaptureTarget::Monitor { index } => *index,
+                _ => 0,
+            };
+            args.push("-f".into());
+            args.push("lavfi".into());
+            args.push("-i".into());
+            args.push(format!(
+                "ddagrab=output_idx={}:framerate={}:draw_mouse={}",
+                idx,
+                settings.fps,
+                if settings.draw_mouse { 1 } else { 0 }
+            ));
+            filters.push("hwdownload".into());
+            filters.push("format=bgra".into());
+        } else {
+            args.push("-f".into());
+            args.push("gdigrab".into());
+            args.push("-framerate".into());
+            args.push(settings.fps.to_string());
+            args.push("-draw_mouse".into());
+            args.push(if settings.draw_mouse { "1" } else { "0" }.into());
+            match target {
+                CaptureTarget::Monitor { index } => {
+                    if let Some(m) = crate::apps::monitors().get(*index) {
+                        if m.x != 0 || m.y != 0 {
+                            args.push("-offset_x".into());
+                            args.push(m.x.to_string());
+                            args.push("-offset_y".into());
+                            args.push(m.y.to_string());
+                        }
+                        args.push("-video_size".into());
+                        args.push(format!("{}x{}", m.width, m.height));
                     }
-                    args.push("-video_size".into());
-                    args.push(format!("{}x{}", m.width, m.height));
+                    args.push("-i".into());
+                    args.push("desktop".into());
                 }
-                args.push("-i".into());
-                args.push("desktop".into());
-            }
-            CaptureTarget::Window { title } => {
-                args.push("-i".into());
-                args.push(format!("title={}", title));
+                CaptureTarget::Window { title } => {
+                    args.push("-i".into());
+                    args.push(format!("title={}", title));
+                }
             }
         }
     } else if cfg!(target_os = "macos") {
@@ -226,11 +264,14 @@ pub fn video_input_args(settings: &Settings, target: &CaptureTarget) -> Vec<Stri
 
     if settings.scale_percent > 0 && settings.scale_percent != 100 {
         let p = settings.scale_percent as f64 / 100.0;
-        args.push("-vf".into());
-        args.push(format!(
+        filters.push(format!(
             "scale=trunc(iw*{}/2)*2:trunc(ih*{}/2)*2",
             p, p
         ));
+    }
+    if !filters.is_empty() {
+        args.push("-vf".into());
+        args.push(filters.join(","));
     }
     args
 }

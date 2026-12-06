@@ -61,6 +61,8 @@ pub struct Settings {
     pub audio_bitrate_kbps: u32,
     pub separate_audio_tracks: bool,
     pub app_audio_process: String,
+    #[serde(default)]
+    pub app_audio_processes: Vec<String>,
     pub watched_apps: Vec<WatchedApp>,
     pub notify_on_app_switch: bool,
     pub precise_trim: bool,
@@ -101,6 +103,7 @@ impl Default for Settings {
             audio_bitrate_kbps: 192,
             separate_audio_tracks: false,
             app_audio_process: String::new(),
+            app_audio_processes: Vec::new(),
             watched_apps: Vec::new(),
             notify_on_app_switch: true,
             precise_trim: true,
@@ -123,7 +126,7 @@ impl Settings {
             self.mic_audio,
             self.mic_device,
             self.system_device,
-            self.app_audio_process,
+            self.app_audio_processes.join(","),
             self.max_clip_secs,
             self.separate_audio_tracks,
             cfg!(windows)
@@ -203,10 +206,15 @@ pub fn config_path(app_dir: &PathBuf) -> PathBuf {
 
 pub fn load(app_dir: &PathBuf) -> Settings {
     let path = config_path(app_dir);
-    match fs::read_to_string(&path) {
+    let mut s = match fs::read_to_string(&path) {
         Ok(txt) => serde_json::from_str::<Settings>(&txt).unwrap_or_default(),
         Err(_) => Settings::default(),
+    };
+    // older versions stored a single app name, carry it over
+    if !s.app_audio_process.is_empty() && s.app_audio_processes.is_empty() {
+        s.app_audio_processes.push(s.app_audio_process.clone());
     }
+    s
 }
 
 pub fn save(app_dir: &PathBuf, settings: &Settings) -> Result<(), String> {

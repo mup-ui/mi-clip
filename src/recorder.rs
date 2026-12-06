@@ -22,6 +22,7 @@ pub struct Recorder {
     seg_dir: PathBuf,
     fingerprint: String,
     seg_secs: f64,
+    last_was_ddagrab: bool,
     pub last_error: Option<String>,
 }
 
@@ -34,6 +35,7 @@ impl Recorder {
             seg_dir: std::env::temp_dir().join("miclip-segments"),
             fingerprint: String::new(),
             seg_secs: 2.0,
+            last_was_ddagrab: false,
             last_error: None,
         }
     }
@@ -84,8 +86,14 @@ impl Recorder {
                     let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
                     crate::diag::log(&format!("ffmpeg exited early with code {}, restarting", code));
                 }
+                if self.last_was_ddagrab {
+                    crate::ffmpeg::disable_ddagrab();
+                    crate::diag::log("ddagrab capture failed, falling back to gdigrab");
+                }
                 self.started_at = None;
                 self.fingerprint.clear();
+                // fingerprint changed (ddagrab flag), restart with fresh args
+                return self.ensure_running(settings, target);
             } else if fp == self.fingerprint {
                 return Ok(());
             } else {
@@ -114,6 +122,7 @@ impl Recorder {
             "-nostdin".into(),
         ];
         args.extend(ffmpeg::video_input_args(settings, target));
+        self.last_was_ddagrab = args.iter().any(|a| a.contains("ddagrab"));
         args.extend(ffmpeg::encoder_args(&self.ffmpeg, settings));
         args.push("-threads".into());
         args.push("3".into());

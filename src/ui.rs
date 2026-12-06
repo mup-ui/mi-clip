@@ -79,6 +79,7 @@ pub struct MiclipApp {
     theme_applied: String,
     motion_applied: bool,
     last_pause_text: String,
+    new_app_audio: String,
 }
 
 #[derive(Clone)]
@@ -124,6 +125,7 @@ impl MiclipApp {
             theme_applied: String::new(),
             motion_applied: !reduce,
             last_pause_text: String::new(),
+            new_app_audio: String::new(),
         };
         app.apply_theme(cc.egui_ctx.clone());
 
@@ -295,6 +297,14 @@ impl MiclipApp {
                 }
                 AppEvent::UpdateFailed(e) => {
                     self.toast(format!("Update check failed: {}", e), None, true);
+                }
+                AppEvent::PickedSaveDir(dir) => {
+                    self.edit.save_dir = dir;
+                    self.dirty = true;
+                }
+                AppEvent::PickedSoundFile(f) => {
+                    self.edit.sound_path = f;
+                    self.dirty = true;
                 }
             }
         }
@@ -710,10 +720,13 @@ impl MiclipApp {
         section(ui, "Storage");
         row(ui, "Save clips to", |ui| {
             if ui.button("Browse").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.edit.save_dir = dir.to_string_lossy().into_owned();
-                    self.dirty = true;
-                }
+                // the dialog runs on its own thread so the window never freezes
+                let tx = self.state.events.clone();
+                std::thread::spawn(move || {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        let _ = tx.send(AppEvent::PickedSaveDir(dir.to_string_lossy().into_owned()));
+                    }
+                });
             }
             if ui.button("Open").clicked() {
                 let dir = std::path::PathBuf::from(&self.edit.save_dir);
@@ -964,16 +977,62 @@ impl MiclipApp {
                     });
             });
         }
-        row(ui, "Focus audio on app (Windows)", |ui| {
-            if ui
+        section(ui, "App audio (Windows)");
+        ui.label(
+            RichText::new("Record sound from only these apps instead of the whole system. Tick them from the list, no typing needed.")
+                .weak()
+                .small(),
+        );
+        let mut running: Vec<String> = lists_ref
+            .map(|l| l.windows.iter().map(|w| w.app.clone()).collect())
+            .unwrap_or_default();
+        for p in &self.edit.app_audio_processes {
+            if !running.contains(p) {
+                running.push(p.clone());
+            }
+        }
+        running.sort_by_key(|n| n.to_lowercase());
+        running.dedup();
+        egui::ScrollArea::vertical()
+            .id_salt("app-audio-list")
+            .max_height(150.0)
+            .show(ui, |ui| {
+                if running.is_empty() {
+                    ui.label(RichText::new("No running apps found yet.").weak().small());
+                }
+                for name in &running {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut on = self.edit.app_audio_processes.contains(name);
+                    if ui.checkbox(&mut on, name).changed() {
+                        if on {
+                            self.edit.app_audio_processes.push(name.clone());
+                        } else {
+                            self.edit.app_audio_processes.retain(|p| p != name);
+                        }
+                        self.dirty = true;
+                    }
+                }
+            });
+        row(ui, "Add by name", |ui| {
+            let add = ui
                 .add(
-                    egui::TextEdit::singleline(&mut self.edit.app_audio_process)
-                        .hint_text("e.g. spotify")
-                        .desired_width(160.0),
+                    egui::TextEdit::singleline(&mut self.new_app_audio)
+                        .hint_text("process name")
+                        .desired_width(140.0),
                 )
-                .changed()
-            {
-                self.dirty = true;
+                .lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let add = add
+                || (ui.button("Add").clicked() && !self.new_app_audio.trim().is_empty());
+            if add && !self.new_app_audio.trim().is_empty() {
+                let n = self.new_app_audio.trim().to_string();
+                if !self.edit.app_audio_processes.contains(&n) {
+                    self.edit.app_audio_processes.push(n);
+                    self.dirty = true;
+                }
+                self.new_app_audio.clear();
             }
         });
         section(ui, "Encoding");
@@ -1071,13 +1130,15 @@ impl MiclipApp {
         });
         row(ui, "Sound file", |ui| {
             if ui.button("Browse").clicked() {
-                if let Some(f) = rfd::FileDialog::new()
-                    .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
-                    .pick_file()
-                {
-                    self.edit.sound_path = f.to_string_lossy().into_owned();
-                    self.dirty = true;
-                }
+                let tx = self.state.events.clone();
+                std::thread::spawn(move || {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
+                        .pick_file()
+                    {
+                        let _ = tx.send(AppEvent::PickedSoundFile(f.to_string_lossy().into_owned()));
+                    }
+                });
             }
         });
         row(ui, "", |ui| {
@@ -1214,6 +1275,11 @@ impl MiclipApp {
                 });
             }
         });
+        ui.label(
+            RichText::new("If a clip fails to save and Windows mentions controlled folder access: open Windows Security > Virus & threat protection > Ransomware protection > Controlled folder access and allow miclip or ffmpeg. Windows blocks unknown apps from writing to folders like Videos by default.")
+                .weak()
+                .small(),
+        );
     }
 
     fn advanced_ui(&mut self, ui: &mut Ui) {

@@ -27,6 +27,8 @@ pub enum AppEvent {
     UpdateAvailable(String, String),
     UpdateUpToDate,
     UpdateFailed(String),
+    PickedSaveDir(String),
+    PickedSoundFile(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -83,11 +85,61 @@ pub fn audio_devices() -> AudioDevices {
             outputs = names(host.output_devices());
         }
     }
+    // cpal can come up empty on some windows setups, fall back to a direct
+    // wasapi enumeration before giving up
+    #[cfg(windows)]
+    if inputs.is_empty() || outputs.is_empty() {
+        let (wi, wo) = wasapi_device_names();
+        if inputs.is_empty() && !wi.is_empty() {
+            crate::diag::log("cpal found no inputs, using wasapi list");
+            inputs = wi;
+        }
+        if outputs.is_empty() && !wo.is_empty() {
+            crate::diag::log("cpal found no outputs, using wasapi list");
+            outputs = wo;
+        }
+    }
+    crate::diag::log(&format!(
+        "audio devices: {} inputs, {} outputs",
+        inputs.len(),
+        outputs.len()
+    ));
     AudioDevices {
         inputs,
         outputs,
         platform: platform_name(),
     }
+}
+
+#[cfg(windows)]
+fn wasapi_device_names() -> (Vec<String>, Vec<String>) {
+    use wasapi::{DeviceEnumerator, Direction};
+    let grab = |dir: Direction| -> Vec<String> {
+        (|| -> Result<Vec<String>, String> {
+            wasapi::initialize_mta()
+                .is_ok()
+                .then_some(())
+                .ok_or_else(|| "com init failed".to_string())?;
+            let collection = DeviceEnumerator::new()
+                .map_err(|e| e.to_string())?
+                .get_device_collection(dir)
+                .map_err(|e| e.to_string())?;
+            let count = collection.get_nbr_devices().map_err(|e| e.to_string())?;
+            let mut names = Vec::new();
+            for i in 0..count {
+                if let Ok(d) = collection.get_device_at_index(i) {
+                    if let Ok(n) = d.get_friendlyname() {
+                        names.push(n);
+                    }
+                }
+            }
+            Ok(names)
+        })()
+        .unwrap_or_default()
+    };
+    let inputs = grab(Direction::Capture);
+    let outputs = grab(Direction::Render);
+    (inputs, outputs)
 }
 
 fn desired_target(settings: &Settings, fg: &Option<AppWindow>) -> crate::ffmpeg::CaptureTarget {
@@ -130,6 +182,25 @@ fn desired_target(settings: &Settings, fg: &Option<AppWindow>) -> crate::ffmpeg:
     }
 }
 
+/// windows controlled folder access (ransomware protection) silently blocks
+/// unknown apps from writing to folders like Videos. translate that into
+/// something a human can act on.
+fn friendly_save_err(e: String) -> String {
+    let l = e.to_lowercase();
+    if l.contains("permission denied")
+        || l.contains("access is denied")
+        || l.contains("operation not permitted")
+        || l.contains("os error 5")
+    {
+        format!(
+            "Windows blocked saving this clip (controlled folder access). Open Windows Security > Virus & threat protection > Ransomware protection and allow miclip or ffmpeg. Original error: {}",
+            e
+        )
+    } else {
+        e
+    }
+}
+
 pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String, String> {
     let settings = state.settings.lock().unwrap().clone();
     let app_name = state
@@ -148,7 +219,7 @@ pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String,
 
     let tmp = std::env::temp_dir().join("miclip-clip-audio");
     let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&tmp).map_err(|e| friendly_save_err(e.to_string()))?;
     let wavs = state
         .audio
         .lock()
@@ -156,7 +227,7 @@ pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String,
         .write_clip_wavs(dur, lag, &tmp);
 
     let save_dir = PathBuf::from(&settings.save_dir);
-    crate::recorder::ensure_save_dir(&save_dir)?;
+    crate::recorder::ensure_save_dir(&save_dir).map_err(friendly_save_err)?;
     let base = settings.clip_name(&app_name, 0);
     let (ffmpeg_path, segments) = {
         let rec = state.recorder.lock().unwrap();
@@ -174,7 +245,8 @@ pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String,
         &wavs,
         &save_dir,
         &base,
-    )?;
+    )
+    .map_err(friendly_save_err)?;
     let _ = std::fs::remove_dir_all(&tmp);
 
     if settings.sound_enabled {

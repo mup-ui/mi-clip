@@ -27,6 +27,10 @@ The default hotkey is F2. Want a different one? Open the Hotkey tab, click the b
 
 The log file is at %APPDATA%\miclip\miclip.log on Windows and ~/.config/miclip/miclip.log on Mac and Linux. Send me that if you report a problem and I can actually fix it.
 
+## If Windows blocks saving a clip
+
+If a clip fails to save and Windows pops up something about controlled folder access, that is Windows Security blocking miclip from writing to protected folders like Videos. It treats unknown apps like ransomware. Fix it in Windows Security > Virus & threat protection > Ransomware protection > Controlled folder access and allow miclip (or ffmpeg), or just pick a save folder that is not protected.
+
 ## Build it yourself
 
 You need Rust. On Windows put ffmpeg.exe in a ffmpeg/ folder next to the built exe, on Mac it comes from the app bundle or your PATH.
