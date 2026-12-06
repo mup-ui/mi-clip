@@ -158,6 +158,7 @@ jobs:
           cp staging/ffmpeg/ffmpeg "$APP/Contents/MacOS/ffmpeg/ffmpeg"
           cp icons/icon.icns "$APP/Contents/Resources/miclip.icns"
           sed "s/0.3.0/$VER/g" Info.plist > "$APP/Contents/Info.plist"
+          codesign --force -s - "$APP/Contents/MacOS/ffmpeg/ffmpeg"
           codesign --force -s - "$APP"
 
           mkdir -p dmg-stage
