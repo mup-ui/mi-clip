@@ -66,11 +66,9 @@ pub struct MiclipApp {
     toasts: Vec<Toast>,
     capturing_hotkey: bool,
     show_welcome: bool,
-    lists: Option<Arc<Lists>>,
-    lists_rx: Receiver<Arc<Lists>>,
-    lists_loading: bool,
-    lists_retries: u32,
-    lists_retry_at: Option<Instant>,
+    mon_slot: ListSlot<Vec<MonitorInfo>>,
+    win_slot: ListSlot<Vec<AppWindow>>,
+    audio_slot: ListSlot<state::AudioDevices>,
     cached_status: StatusInfo,
     status_at: Instant,
     visible: bool,
@@ -82,11 +80,97 @@ pub struct MiclipApp {
     new_app_audio: String,
 }
 
-#[derive(Clone)]
-struct Lists {
-    monitors: Vec<MonitorInfo>,
-    windows: Vec<AppWindow>,
-    audio: state::AudioDevices,
+/// one background-loaded list. every list loads on its own thread so one slow
+/// or hanging source (monitors, windows, audio devices) can never starve the
+/// others. empty results are retried a couple of times.
+struct ListSlot<T: Clone> {
+    data: Option<T>,
+    rx: std::sync::mpsc::Receiver<T>,
+    loading: bool,
+    retries: u32,
+    retry_at: Option<Instant>,
+}
+
+impl<T: Clone + Send + 'static> ListSlot<T> {
+    fn new() -> Self {
+        let (_, rx) = std::sync::mpsc::channel();
+        Self {
+            data: None,
+            rx,
+            loading: false,
+            retries: 0,
+            retry_at: None,
+        }
+    }
+
+    fn request(&mut self, load: impl Fn() -> T + Send + 'static) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.retries = 0;
+        self.retry_at = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rx = rx;
+        std::thread::spawn(move || {
+            let _ = tx.send(load());
+        });
+    }
+
+    fn poll(&mut self, load: impl Fn() -> T + Send + 'static, is_empty: impl Fn(&T) -> bool) {
+        if let Ok(v) = self.rx.try_recv() {
+            if is_empty(&v) && self.retries < 2 {
+                self.retries += 1;
+                self.retry_at = Some(Instant::now() + Duration::from_secs(3));
+            } else {
+                self.loading = false;
+                self.retries = 0;
+                self.retry_at = None;
+                self.data = Some(v);
+            }
+        }
+        if let Some(at) = self.retry_at {
+            if Instant::now() >= at {
+                self.retry_at = None;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.rx = rx;
+                std::thread::spawn(move || {
+                    let _ = tx.send(load());
+                });
+            }
+        }
+    }
+
+    fn get(
+        &mut self,
+        load: impl Fn() -> T + Send + 'static + Clone,
+        is_empty: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        if self.data.is_none() && !self.loading {
+            self.request(load.clone());
+        }
+        self.poll(load, is_empty);
+        self.data.clone()
+    }
+}
+
+fn load_monitors() -> Vec<MonitorInfo> {
+    let t = Instant::now();
+    let m = crate::apps::monitors();
+    crate::diag::log(&format!(
+        "monitors loaded: {} in {}ms",
+        m.len(),
+        t.elapsed().as_millis()
+    ));
+    m
+}
+
+fn load_windows() -> Vec<AppWindow> {
+    crate::apps::windows_list()
+}
+
+fn load_audio() -> state::AudioDevices {
+    state::audio_devices()
 }
 
 impl MiclipApp {
@@ -100,8 +184,6 @@ impl MiclipApp {
         let settings = state.settings.lock().unwrap().clone();
         let reduce = settings.reduce_motion;
         let first_status = state::status(&state);
-        let (lists_tx, lists_rx) = std::sync::mpsc::channel();
-        spawn_lists_load(lists_tx);
         let mut app = Self {
             state,
             events,
@@ -112,11 +194,9 @@ impl MiclipApp {
             toasts: Vec::new(),
             capturing_hotkey: false,
             show_welcome: first_run,
-            lists: None,
-            lists_rx,
-            lists_loading: true,
-            lists_retries: 0,
-            lists_retry_at: None,
+            mon_slot: ListSlot::new(),
+            win_slot: ListSlot::new(),
+            audio_slot: ListSlot::new(),
             cached_status: first_status,
             status_at: Instant::now(),
             visible: first_run,
@@ -168,7 +248,7 @@ impl MiclipApp {
             msg: msg.into(),
             path,
             err,
-            sticky: false,
+            sticky: err,
             born: Instant::now(),
         });
     }
@@ -189,28 +269,20 @@ impl MiclipApp {
     }
 
     fn poll_lists(&mut self) {
-        if let Ok(l) = self.lists_rx.try_recv() {
-            // device enumeration can come back empty right after boot or a
-            // driver change, retry a couple of times before giving up
-            if (l.audio.inputs.is_empty() || l.audio.outputs.is_empty())
-                && self.lists_retries < 2
-            {
-                self.lists_retries += 1;
-                self.lists_retry_at = Some(Instant::now() + Duration::from_secs(3));
-            } else {
-                self.lists_loading = false;
-                self.lists_retries = 0;
-                self.lists_retry_at = None;
-                self.lists = Some(l);
-            }
+        self.mon_slot
+            .poll(load_monitors, |v| v.is_empty());
+        self.win_slot.poll(load_windows, |v| v.is_empty());
+        self.audio_slot
+            .poll(load_audio, |v| v.inputs.is_empty() && v.outputs.is_empty());
+        // kick off the first load as early as possible
+        if self.mon_slot.data.is_none() && !self.mon_slot.loading {
+            self.mon_slot.request(load_monitors);
         }
-        if let Some(at) = self.lists_retry_at {
-            if Instant::now() >= at {
-                self.lists_retry_at = None;
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.lists_rx = rx;
-                spawn_lists_load(tx);
-            }
+        if self.win_slot.data.is_none() && !self.win_slot.loading {
+            self.win_slot.request(load_windows);
+        }
+        if self.audio_slot.data.is_none() && !self.audio_slot.loading {
+            self.audio_slot.request(load_audio);
         }
     }
 
@@ -304,6 +376,14 @@ impl MiclipApp {
                 }
                 AppEvent::PickedSoundFile(f) => {
                     self.edit.sound_path = f;
+                    self.dirty = true;
+                }
+                AppEvent::PickedAppExes(names) => {
+                    for n in names {
+                        if !self.edit.app_audio_processes.contains(&n) {
+                            self.edit.app_audio_processes.push(n);
+                        }
+                    }
                     self.dirty = true;
                 }
             }
@@ -624,15 +704,13 @@ fn diag_log(msg: &str) {
     crate::diag::log(msg);
 }
 
-fn spawn_lists_load(tx: std::sync::mpsc::Sender<Arc<Lists>>) {
-    std::thread::spawn(move || {
-        let lists = Lists {
-            monitors: crate::apps::monitors(),
-            windows: crate::apps::windows_list(),
-            audio: state::audio_devices(),
-        };
-        let _ = tx.send(Arc::new(lists));
-    });
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}...", s.chars().take(n).collect::<String>())
+    }
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -720,13 +798,28 @@ impl MiclipApp {
         section(ui, "Storage");
         row(ui, "Save clips to", |ui| {
             if ui.button("Browse").clicked() {
-                // the dialog runs on its own thread so the window never freezes
-                let tx = self.state.events.clone();
-                std::thread::spawn(move || {
+                // on mac the dialog has to run on the main thread, everywhere
+                // else it runs on its own thread (with com initialized) so the
+                // window never freezes
+                #[cfg(target_os = "macos")]
+                {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        let _ = tx.send(AppEvent::PickedSaveDir(dir.to_string_lossy().into_owned()));
+                        self.edit.save_dir = dir.to_string_lossy().into_owned();
+                        self.dirty = true;
                     }
-                });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let tx = self.state.events.clone();
+                    std::thread::spawn(move || {
+                        crate::apps::init_com_sta();
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            let _ = tx.send(AppEvent::PickedSaveDir(
+                                dir.to_string_lossy().into_owned(),
+                            ));
+                        }
+                    });
+                }
             }
             if ui.button("Open").clicked() {
                 let dir = std::path::PathBuf::from(&self.edit.save_dir);
@@ -770,74 +863,89 @@ impl MiclipApp {
     }
 
     fn capture_ui(&mut self, ui: &mut Ui) {
-        let lists = self.lists();
-        let lists_ref = lists.as_deref();
-        section(ui, "Source");
-        row(ui, "Capture", |ui| {
-            egui::ComboBox::from_id_salt("capture-mode")
-                .selected_text(match self.edit.capture_mode {
-                    CaptureMode::Monitor => "Whole monitor",
-                    CaptureMode::FocusedApp => "Focused app window",
-                    CaptureMode::SpecificWindow => "A specific window",
-                })
-                .show_ui(ui, |ui| {
-                    ui.set_min_width(160.0);
-                    ui.selectable_value(
-                        &mut self.edit.capture_mode,
-                        CaptureMode::Monitor,
-                        "Whole monitor",
-                    );
-                    ui.selectable_value(
-                        &mut self.edit.capture_mode,
-                        CaptureMode::FocusedApp,
-                        "Focused app window",
-                    );
-                    ui.selectable_value(
-                        &mut self.edit.capture_mode,
-                        CaptureMode::SpecificWindow,
-                        "A specific window",
-                    );
-                });
+        let monitors = self.monitors();
+        let windows = self.windows();
+        section(ui, "Choose what to record");
+        ui.label(
+            RichText::new("Pick a monitor or a window, like a screen share picker.")
+                .weak()
+                .small(),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            for m in &monitors {
+                let selected = self.edit.capture_mode == CaptureMode::Monitor
+                    && self.edit.monitor_index == m.index;
+                let name = if m.is_primary {
+                    format!("{} (primary)", m.name)
+                } else {
+                    m.name.clone()
+                };
+                let label = format!("{}\n{} x {}", name, m.width, m.height);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).small())
+                            .selected(selected)
+                            .min_size(egui::vec2(150.0, 52.0)),
+                    )
+                    .clicked()
+                {
+                    self.edit.capture_mode = CaptureMode::Monitor;
+                    self.edit.monitor_index = m.index;
+                    self.dirty = true;
+                }
+            }
+            if monitors.is_empty() {
+                ui.label(RichText::new("looking for monitors...").weak());
+            }
         });
-        if self.edit.capture_mode == CaptureMode::Monitor {
-            row(ui, "Monitor", |ui| {
-                egui::ComboBox::from_id_salt("monitor")
-                    .selected_text(monitor_label(lists_ref, self.edit.monitor_index))
-                    .show_ui(ui, |ui| {
-                        if let Some(l) = lists_ref {
-                            for m in &l.monitors {
-                                ui.selectable_value(
-                                    &mut self.edit.monitor_index,
-                                    m.index,
-                                    monitor_text(m),
-                                );
-                            }
-                        }
-                    });
-            });
-        }
-        if self.edit.capture_mode == CaptureMode::SpecificWindow {
-            row(ui, "Window", |ui| {
-                egui::ComboBox::from_id_salt("window")
-                    .selected_text(window_label(lists_ref, &self.edit.specific_window_title))
-                    .show_ui(ui, |ui| {
-                        if let Some(l) = lists_ref {
-                            for w in &l.windows {
-                                ui.selectable_value(
-                                    &mut self.edit.specific_window_title,
-                                    w.title.clone(),
-                                    window_text(w),
-                                );
-                            }
-                        }
-                    });
-            });
-            ui.label(
-                RichText::new("Window capture needs Windows. On macOS the focused app clips its monitor.")
-                    .weak()
-                    .small(),
-            );
-        }
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Or a single window:").weak().small());
+        ui.horizontal_wrapped(|ui| {
+            let focused_selected = self.edit.capture_mode == CaptureMode::FocusedApp;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Focused app\nwhatever is on top").small(),
+                    )
+                    .selected(focused_selected)
+                    .min_size(egui::vec2(170.0, 52.0)),
+                )
+                .clicked()
+            {
+                self.edit.capture_mode = CaptureMode::FocusedApp;
+                self.dirty = true;
+            }
+            for w in windows.iter().take(60) {
+                let selected = self.edit.capture_mode == CaptureMode::SpecificWindow
+                    && self.edit.specific_window_title == w.title;
+                let label = format!("{}\n{}", w.app, truncate(&w.title, 24));
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).small())
+                            .selected(selected)
+                            .min_size(egui::vec2(170.0, 52.0)),
+                    )
+                    .clicked()
+                {
+                    self.edit.capture_mode = CaptureMode::SpecificWindow;
+                    self.edit.specific_window_title = w.title.clone();
+                    self.dirty = true;
+                }
+            }
+            if windows.is_empty() {
+                ui.label(RichText::new("looking for windows...").weak());
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Window capture needs Windows. On macOS the focused app clips its monitor.")
+                .weak()
+                .small(),
+        );
+
         section(ui, "Video quality");
         row(ui, "Frame rate", |ui| {
             egui::ComboBox::from_id_salt("fps")
@@ -893,15 +1001,15 @@ impl MiclipApp {
     }
 
     fn audio_ui(&mut self, ui: &mut Ui) {
-        let lists = self.lists();
-        let lists_ref = lists.as_deref();
+        let audio = self.audio();
+        let windows = self.windows();
         section(ui, "Sources");
         row(ui, "", |ui| {
             if ui.button("Refresh devices").clicked() {
-                self.lists = None;
-                self.request_lists();
+                self.audio_slot.data = None;
+                self.audio_slot.request(load_audio);
             }
-            if self.lists_loading {
+            if self.audio_slot.loading {
                 ui.label(RichText::new("scanning devices...").weak().small());
             }
         });
@@ -918,28 +1026,18 @@ impl MiclipApp {
                         self.edit.system_device.is_empty(),
                     ))
                     .show_ui(ui, |ui| {
-                        if let Some(l) = lists_ref {
-                            let opts = if l.audio.platform == "windows" {
-                                &l.audio.outputs
-                            } else {
-                                &l.audio.inputs
-                            };
-                            ui.selectable_value(
-                                &mut self.edit.system_device,
-                                String::new(),
-                                "Default",
-                            );
-                            for n in opts {
-                                ui.selectable_value(
-                                    &mut self.edit.system_device,
-                                    n.clone(),
-                                    n.clone(),
-                                );
-                            }
+                        let opts = if audio.platform == "windows" {
+                            &audio.outputs
+                        } else {
+                            &audio.inputs
+                        };
+                        ui.selectable_value(&mut self.edit.system_device, String::new(), "Default");
+                        for n in opts {
+                            ui.selectable_value(&mut self.edit.system_device, n.clone(), n.clone());
                         }
                     });
             });
-            if lists_ref.map(|l| l.audio.platform.as_str()) == Some("macos") {
+            if audio.platform == "macos" {
                 ui.label(
                     RichText::new("On macOS, system sound needs a loopback device like BlackHole.")
                         .weak()
@@ -960,19 +1058,9 @@ impl MiclipApp {
                         self.edit.mic_device.is_empty(),
                     ))
                     .show_ui(ui, |ui| {
-                        if let Some(l) = lists_ref {
-                            ui.selectable_value(
-                                &mut self.edit.mic_device,
-                                String::new(),
-                                "Default",
-                            );
-                            for n in &l.audio.inputs {
-                                ui.selectable_value(
-                                    &mut self.edit.mic_device,
-                                    n.clone(),
-                                    n.clone(),
-                                );
-                            }
+                        ui.selectable_value(&mut self.edit.mic_device, String::new(), "Default");
+                        for n in &audio.inputs {
+                            ui.selectable_value(&mut self.edit.mic_device, n.clone(), n.clone());
                         }
                     });
             });
@@ -983,9 +1071,7 @@ impl MiclipApp {
                 .weak()
                 .small(),
         );
-        let mut running: Vec<String> = lists_ref
-            .map(|l| l.windows.iter().map(|w| w.app.clone()).collect())
-            .unwrap_or_default();
+        let mut running: Vec<String> = windows.iter().map(|w| w.app.clone()).collect();
         for p in &self.edit.app_audio_processes {
             if !running.contains(p) {
                 running.push(p.clone());
@@ -1034,6 +1120,33 @@ impl MiclipApp {
                 }
                 self.new_app_audio.clear();
             }
+        });
+        row(ui, "", |ui| {
+            if ui.button("Browse exe files...").clicked() {
+                let tx = self.state.events.clone();
+                std::thread::spawn(move || {
+                    crate::apps::init_com_sta();
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Programs", &["exe"])
+                        .pick_files()
+                    {
+                        let mut names = Vec::new();
+                        for f in files {
+                            if let Some(stem) = f.file_stem() {
+                                names.push(stem.to_string_lossy().into_owned());
+                            }
+                        }
+                        if !names.is_empty() {
+                            let _ = tx.send(AppEvent::PickedAppExes(names));
+                        }
+                    }
+                });
+            }
+            ui.label(
+                RichText::new("Pick one or more programs, multi select works")
+                    .weak()
+                    .small(),
+            );
         });
         section(ui, "Encoding");
         row(ui, "Audio bitrate", |ui| {
@@ -1130,15 +1243,31 @@ impl MiclipApp {
         });
         row(ui, "Sound file", |ui| {
             if ui.button("Browse").clicked() {
-                let tx = self.state.events.clone();
-                std::thread::spawn(move || {
+                #[cfg(target_os = "macos")]
+                {
                     if let Some(f) = rfd::FileDialog::new()
                         .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
                         .pick_file()
                     {
-                        let _ = tx.send(AppEvent::PickedSoundFile(f.to_string_lossy().into_owned()));
+                        self.edit.sound_path = f.to_string_lossy().into_owned();
+                        self.dirty = true;
                     }
-                });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let tx = self.state.events.clone();
+                    std::thread::spawn(move || {
+                        crate::apps::init_com_sta();
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
+                            .pick_file()
+                        {
+                            let _ = tx.send(AppEvent::PickedSoundFile(
+                                f.to_string_lossy().into_owned(),
+                            ));
+                        }
+                    });
+                }
             }
         });
         row(ui, "", |ui| {
@@ -1171,8 +1300,7 @@ impl MiclipApp {
     }
 
     fn apps_ui(&mut self, ui: &mut Ui) {
-        let lists = self.lists();
-        let lists_ref = lists.as_deref();
+        let windows = self.windows();
         section(ui, "Watched apps");
         ui.label(
             RichText::new("Tick an app to focus the clip on its window while you are using it.")
@@ -1180,13 +1308,13 @@ impl MiclipApp {
                 .small(),
         );
         ui.add_space(4.0);
-        if let Some(l) = lists_ref {
+        if !windows.is_empty() {
             let mut seen = std::collections::HashSet::new();
             egui::ScrollArea::vertical()
                 .id_salt("watch-list")
                 .max_height(280.0)
                 .show(ui, |ui| {
-                    for w in &l.windows {
+                    for w in &windows {
                         let key = w.app.to_lowercase();
                         if w.app.is_empty() || !seen.insert(key.clone()) {
                             continue;
@@ -1221,8 +1349,8 @@ impl MiclipApp {
             ui.label(RichText::new("Loading apps...").weak());
         }
         if ui.button("Refresh list").clicked() {
-            self.lists = None;
-            self.request_lists();
+            self.win_slot.data = None;
+            self.win_slot.request(load_windows);
         }
         ui.add_space(6.0);
         if ui.checkbox(&mut self.edit.notify_on_app_switch, "").changed() {
@@ -1365,23 +1493,24 @@ impl MiclipApp {
         }
     }
 
-    fn lists(&mut self) -> Option<Arc<Lists>> {
-        if self.lists.is_none() {
-            self.request_lists();
-        }
-        self.lists.clone()
+    fn monitors(&mut self) -> Vec<MonitorInfo> {
+        self.mon_slot
+            .get(load_monitors, |v| v.is_empty())
+            .unwrap_or_default()
     }
 
-    fn request_lists(&mut self) {
-        if self.lists_loading {
-            return;
-        }
-        self.lists_loading = true;
-        self.lists_retries = 0;
-        self.lists_retry_at = None;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.lists_rx = rx;
-        spawn_lists_load(tx);
+    fn windows(&mut self) -> Vec<AppWindow> {
+        self.win_slot.get(load_windows, |v| v.is_empty()).unwrap_or_default()
+    }
+
+    fn audio(&mut self) -> state::AudioDevices {
+        self.audio_slot.get(load_audio, |v| {
+            v.inputs.is_empty() && v.outputs.is_empty()
+        }).unwrap_or(state::AudioDevices {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            platform: state::platform_name(),
+        })
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
@@ -1414,10 +1543,8 @@ impl MiclipApp {
                         }
                         if sticky {
                             ui.horizontal(|ui| {
-                                if ui.small_button("Open page").clicked() {
-                                    if let Some(p) = &path {
-                                        open_url = Some(p.clone());
-                                    }
+                                if path.is_some() && ui.small_button("Open page").clicked() {
+                                    open_url = path.clone();
                                 }
                                 if ui.small_button("Dismiss").clicked() {
                                     dismiss = Some(i);
@@ -1438,35 +1565,6 @@ impl MiclipApp {
             }
         }
     }
-}
-
-fn monitor_text(m: &MonitorInfo) -> String {
-    if m.width > 0 {
-        format!("{} ({}x{})", m.name, m.width, m.height)
-    } else {
-        m.name.clone()
-    }
-}
-
-fn monitor_label(lists: Option<&Lists>, index: usize) -> String {
-    lists
-        .and_then(|l| l.monitors.iter().find(|m| m.index == index))
-        .map(monitor_text)
-        .unwrap_or_else(|| format!("Monitor {}", index + 1))
-}
-
-fn window_text(w: &AppWindow) -> String {
-    format!("{}: {}", w.app, w.title)
-}
-
-fn window_label(lists: Option<&Lists>, title: &str) -> String {
-    if title.is_empty() {
-        return "Pick a window".to_string();
-    }
-    lists
-        .and_then(|l| l.windows.iter().find(|w| w.title == title))
-        .map(window_text)
-        .unwrap_or_else(|| title.to_string())
 }
 
 fn device_label(device: &str, empty: bool) -> String {

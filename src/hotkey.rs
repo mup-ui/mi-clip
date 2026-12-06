@@ -11,6 +11,26 @@ use crate::settings::{Settings, TriggerMode};
 const TAP_THRESHOLD_MS: u128 = 300;
 const POLL_MS: u64 = 10;
 
+// the global hotkey manager creates its hidden message window on whatever
+// thread calls new(). windows only delivers WM_HOTKEY while that thread pumps
+// its message queue, so without this the hotkey registers fine and then just
+// never fires. this was the whole reason hotkeys looked dead on windows.
+#[cfg(windows)]
+fn pump_window_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pump_window_messages() {}
+
 pub enum HotkeyMsg {
     Set(String, Sender<Result<(), String>>),
 }
@@ -134,14 +154,14 @@ pub fn spawn_thread(
             while let Ok(event) = receiver.try_recv() {
                 if event.id != current.id {
                     continue;
-                }
-                match event.state {
+                }                match event.state {
                     HotKeyState::Pressed => {
                         pressed_at = Some(Instant::now());
                         let snapshot = settings.lock().unwrap().clone();
                         if let Some(dur) =
                             clip_duration_for_event(&snapshot, HotKeyState::Pressed, 0)
                         {
+                            crate::diag::log(&format!("hotkey pressed, clip {}s", dur));
                             on_clip(dur);
                         }
                     }
@@ -154,11 +174,16 @@ pub fn spawn_thread(
                         if let Some(dur) =
                             clip_duration_for_event(&snapshot, HotKeyState::Released, held)
                         {
+                            crate::diag::log(&format!(
+                                "hotkey released after {}ms, clip {}s",
+                                held, dur
+                            ));
                             on_clip(dur);
                         }
                     }
                 }
             }
+            pump_window_messages();
             std::thread::sleep(Duration::from_millis(POLL_MS));
         }
     });

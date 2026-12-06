@@ -1,6 +1,6 @@
 [package]
 name = "miclip"
-version = "0.4.0"
+version = "0.4.1"
 description = "Clip the last 30 seconds of your screen with one key press"
 edition = "2021"
 rust-version = "1.77"

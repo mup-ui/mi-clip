@@ -44,8 +44,8 @@ pub fn xcap_monitors() -> Vec<MonitorInfo> {
 mod imp {
     use std::cell::RefCell;
 
-    use windows::core::PWSTR;
     use windows::core::BOOL;
+    use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -59,7 +59,65 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use super::{AppWindow, MonitorInfo};
 
     pub fn monitors() -> Vec<MonitorInfo> {
-        super::xcap_monitors()
+        // EnumDisplayMonitors is fast and never hangs, unlike dxgi based
+        // enumeration which can stall on hybrid gpu laptops and starve every
+        // list in the app. it also matches ddagrab output_idx ordering.
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+        extern "system" fn monitor_cb(
+            hmonitor: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            unsafe {
+                let list = &*(lparam.0 as *const RefCell<Vec<MonitorInfo>>);
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
+                    let len = info
+                        .szDevice
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(info.szDevice.len());
+                    let name = String::from_utf16_lossy(&info.szDevice[..len]);
+                    list.borrow_mut().push(MonitorInfo {
+                        index: 0,
+                        name,
+                        x: info.monitorInfo.rcMonitor.left,
+                        y: info.monitorInfo.rcMonitor.top,
+                        width: (info.monitorInfo.rcMonitor.right
+                            - info.monitorInfo.rcMonitor.left)
+                            .max(0) as u32,
+                        height: (info.monitorInfo.rcMonitor.bottom
+                            - info.monitorInfo.rcMonitor.top)
+                            .max(0) as u32,
+                        is_primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                    });
+                }
+            }
+            BOOL(1)
+        }
+
+        let out: Box<RefCell<Vec<MonitorInfo>>> = Box::new(RefCell::new(Vec::new()));
+        let ptr = Box::into_raw(out);
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(monitor_cb),
+                LPARAM(ptr as isize),
+            );
+        }
+        let mut out = unsafe { Box::from_raw(ptr) }.into_inner();
+        for (i, m) in out.iter_mut().enumerate() {
+            m.index = i;
+        }
+        out
     }
 
     fn monitor_index_for_point(x: i32, y: i32, monitors: &[super::MonitorInfo]) -> usize {
@@ -165,6 +223,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     }
 
     pub fn windows_list() -> Vec<AppWindow> {
+        let t = std::time::Instant::now();
         let fg = unsafe { GetForegroundWindow() };
         let monitors = super::xcap_monitors();
         let mut out = Vec::new();
@@ -173,6 +232,11 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
                 out.push(w);
             }
         }
+        crate::diag::log(&format!(
+            "windows list: {} windows in {}ms",
+            out.len(),
+            t.elapsed().as_millis()
+        ));
         out
     }
 
@@ -252,6 +316,19 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// file dialogs (rfd) need com initialized as apartment threaded on windows.
+/// the main window thread gets that from winit, worker threads do not.
+#[cfg(windows)]
+pub fn init_com_sta() {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn init_com_sta() {}
 
 pub fn find_watch_rule<'a>(
     settings: &'a crate::settings::Settings,

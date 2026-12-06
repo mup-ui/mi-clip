@@ -29,6 +29,7 @@ pub enum AppEvent {
     UpdateFailed(String),
     PickedSaveDir(String),
     PickedSoundFile(String),
+    PickedAppExes(Vec<String>),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

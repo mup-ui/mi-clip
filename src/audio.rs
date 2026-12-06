@@ -7,7 +7,11 @@ use std::thread::JoinHandle;
 use crate::settings::Settings;
 
 pub struct Ring {
-    pub data: Vec<f32>,
+    // stored as i16 (what the wav export uses anyway) and grown lazily, so a
+    // 5 minute ring costs 60mb only after 5 minutes of actual audio instead of
+    // 121mb of zeros the moment the app opens
+    data: Vec<i16>,
+    cap_samples: usize,
     pub rate: u32,
     pub channels: u16,
     pos: usize,
@@ -16,9 +20,12 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(cap_secs: u32, rate: u32, channels: u16) -> Self {
-        let cap = (cap_secs.max(1) as usize) * rate as usize * channels as usize;
+        let cap_samples = (cap_secs.max(1) as usize)
+            * rate as usize
+            * channels as usize;
         Self {
-            data: vec![0.0; cap],
+            data: Vec::new(),
+            cap_samples,
             rate,
             channels,
             pos: 0,
@@ -28,10 +35,16 @@ impl Ring {
 
     pub fn push(&mut self, samples: &[f32]) {
         for &s in samples {
-            self.data[self.pos] = s;
-            self.pos = (self.pos + 1) % self.data.len();
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            if self.data.len() < self.cap_samples {
+                self.data.push(v);
+                self.pos = self.data.len() % self.cap_samples;
+            } else {
+                self.data[self.pos] = v;
+                self.pos = (self.pos + 1) % self.cap_samples;
+            }
         }
-        self.filled = (self.filled + samples.len()).min(self.data.len());
+        self.filled = (self.filled + samples.len()).min(self.cap_samples);
     }
 
     pub fn frames_available(&self) -> usize {
@@ -42,12 +55,19 @@ impl Ring {
         let take = frames.min(self.frames_available());
         let n = take * self.channels as usize;
         let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
         let start = (self.pos + self.data.len() - n) % self.data.len();
         if start + n <= self.data.len() {
-            out.extend_from_slice(&self.data[start..start + n]);
+            out.extend(self.data[start..start + n].iter().map(|&v| v as f32 / 32768.0));
         } else {
-            out.extend_from_slice(&self.data[start..]);
-            out.extend_from_slice(&self.data[..n - (self.data.len() - start)]);
+            out.extend(self.data[start..].iter().map(|&v| v as f32 / 32768.0));
+            out.extend(
+                self.data[..n - (self.data.len() - start)]
+                    .iter()
+                    .map(|&v| v as f32 / 32768.0),
+            );
         }
         out
     }
