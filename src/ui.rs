@@ -52,6 +52,7 @@ struct Toast {
     msg: String,
     path: Option<String>,
     err: bool,
+    sticky: bool,
     born: Instant,
 }
 
@@ -125,6 +126,18 @@ impl MiclipApp {
             last_pause_text: String::new(),
         };
         app.apply_theme(cc.egui_ctx.clone());
+
+        // check for updates once in the background, quietly
+        {
+            let st = app.state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(15));
+                if let Ok(Some((v, url))) = crate::update::check() {
+                    let _ = st.events.send(AppEvent::UpdateAvailable(v, url));
+                }
+            });
+        }
+
         app
     }
 
@@ -153,6 +166,17 @@ impl MiclipApp {
             msg: msg.into(),
             path,
             err,
+            sticky: false,
+            born: Instant::now(),
+        });
+    }
+
+    fn sticky_toast(&mut self, msg: impl Into<String>, path: Option<String>) {
+        self.toasts.push(Toast {
+            msg: msg.into(),
+            path,
+            err: false,
+            sticky: true,
             born: Instant::now(),
         });
     }
@@ -255,6 +279,22 @@ impl MiclipApp {
                     if self.edit.notify_on_app_switch {
                         self.toast(format!("Focused app: {}", fg.app), None, false);
                     }
+                }
+                AppEvent::UpdateAvailable(version, url) => {
+                    self.sticky_toast(
+                        format!(
+                            "miclip {} is out, you have {}",
+                            version,
+                            crate::update::CURRENT
+                        ),
+                        Some(url),
+                    );
+                }
+                AppEvent::UpdateUpToDate => {
+                    self.toast("You're on the latest version", None, false);
+                }
+                AppEvent::UpdateFailed(e) => {
+                    self.toast(format!("Update check failed: {}", e), None, true);
                 }
             }
         }
@@ -1217,6 +1257,25 @@ impl MiclipApp {
                     .speed(1),
             );
         });
+        section(ui, "Updates");
+        row(ui, "Current version", |ui| {
+            ui.label(crate::update::CURRENT);
+            if ui.button("Check for updates").clicked() {
+                self.toast("Checking...", None, false);
+                let st = self.state.clone();
+                std::thread::spawn(move || match crate::update::check() {
+                    Ok(Some((v, url))) => {
+                        let _ = st.events.send(AppEvent::UpdateAvailable(v, url));
+                    }
+                    Ok(None) => {
+                        let _ = st.events.send(AppEvent::UpdateUpToDate);
+                    }
+                    Err(e) => {
+                        let _ = st.events.send(AppEvent::UpdateFailed(e));
+                    }
+                });
+            }
+        });
         section(ui, "ffmpeg");
         row(ui, "ffmpeg path", |ui| {
             if ui
@@ -1261,19 +1320,22 @@ impl MiclipApp {
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         self.toasts
-            .retain(|t| t.born.elapsed() < Duration::from_secs(4));
+            .retain(|t| t.sticky || t.born.elapsed() < Duration::from_secs(4));
         if self.toasts.is_empty() {
             return;
         }
+        let mut open_url: Option<String> = None;
+        let mut dismiss: Option<usize> = None;
         egui::Area::new(egui::Id::new("toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
             .show(ctx, |ui| {
-                let toasts: Vec<(String, Option<String>, bool)> = self
+                let toasts: Vec<(usize, String, Option<String>, bool, bool)> = self
                     .toasts
                     .iter()
-                    .map(|t| (t.msg.clone(), t.path.clone(), t.err))
+                    .enumerate()
+                    .map(|(i, t)| (i, t.msg.clone(), t.path.clone(), t.err, t.sticky))
                     .collect();
-                for (msg, path, err) in toasts {
+                for (i, msg, path, err, sticky) in toasts {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(200.0);
                         ui.label(if err {
@@ -1284,9 +1346,31 @@ impl MiclipApp {
                         if let Some(p) = &path {
                             ui.label(RichText::new(p).weak().small());
                         }
+                        if sticky {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Open page").clicked() {
+                                    if let Some(p) = &path {
+                                        open_url = Some(p.clone());
+                                    }
+                                }
+                                if ui.small_button("Dismiss").clicked() {
+                                    dismiss = Some(i);
+                                }
+                            });
+                        }
                     });
                 }
             });
+        if let Some(u) = open_url {
+            std::thread::spawn(move || {
+                let _ = open::that(u);
+            });
+        }
+        if let Some(i) = dismiss {
+            if i < self.toasts.len() {
+                self.toasts.remove(i);
+            }
+        }
     }
 }
 

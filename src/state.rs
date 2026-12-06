@@ -24,6 +24,9 @@ pub enum AppEvent {
     ClipSaved(String),
     ClipFailed(String),
     Foreground(AppWindow),
+    UpdateAvailable(String, String),
+    UpdateUpToDate,
+    UpdateFailed(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

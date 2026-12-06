@@ -1,6 +1,6 @@
 [package]
 name = "miclip"
-version = "0.3.2"
+version = "0.3.3"
 description = "Clip the last 30 seconds of your screen with one key press"
 edition = "2021"
 rust-version = "1.77"
@@ -11,6 +11,7 @@ winresource = "0.1"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
 global-hotkey = "0.10"
 cpal = "0.18"
 rodio = "0.23"

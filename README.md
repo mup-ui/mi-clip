@@ -15,6 +15,7 @@ No account, no login, none of that. ffmpeg comes with the download so you don't 
 7. Recent clips list, one click to open a clip or its folder.
 8. A sound plays when a clip saves. Use the built in chime or your own file.
 9. Optional start with Windows, and you can pause the buffer from the tray.
+10. Checks GitHub for a new version and tells you when there is one. You can also check yourself in the Advanced tab.
 
 ## Install
 

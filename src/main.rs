@@ -13,6 +13,7 @@ mod sound;
 mod state;
 mod tray;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod windows_audio;
 

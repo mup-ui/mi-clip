@@ -12,6 +12,12 @@ UninstPage uninstConfirm
 UninstPage instfiles
 
 Section "Install"
+  ; close a running miclip so the exe can be replaced
+  DetailPrint "Closing miclip if it is running..."
+  nsExec::Exec 'taskkill /IM miclip.exe /F'
+  Pop $0
+  Sleep 500
+
   SetOutPath $INSTDIR
   File /r staging\*.*
   WriteUninstaller "$INSTDIR\uninstall.exe"
