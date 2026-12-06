@@ -20,8 +20,6 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Download ffmpeg
         shell: pwsh
@@ -29,32 +27,33 @@ jobs:
           $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
           Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
           Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-tmp
-          New-Item -ItemType Directory -Force -Path src-tauri/resources/ffmpeg | Out-Null
+          New-Item -ItemType Directory -Force -Path staging/ffmpeg | Out-Null
           $exe = Get-ChildItem -Recurse -Filter ffmpeg.exe ffmpeg-tmp | Select-Object -First 1
-          Copy-Item $exe.FullName src-tauri/resources/ffmpeg/ffmpeg.exe
+          Copy-Item $exe.FullName staging/ffmpeg/ffmpeg.exe
 
-      - name: Install frontend deps
-        run: npm install
+      - name: Build
+        run: cargo build --release
 
-      - name: Build app
-        run: npm run tauri build
-
-      - name: Collect artifacts
+      - name: Portable zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item src-tauri/target/release/bundle/nsis/*.exe dist/
-          New-Item -ItemType Directory -Force -Path dist/portable/resources/ffmpeg | Out-Null
-          Copy-Item src-tauri/target/release/miclip.exe dist/portable/
-          Copy-Item src-tauri/resources/ffmpeg/ffmpeg.exe dist/portable/resources/ffmpeg/
-          Compress-Archive -Path dist/portable/* -DestinationPath dist/miclip-windows-portable.zip
-          Remove-Item -Recurse -Force dist/portable
+          Copy-Item target/release/miclip.exe staging/
+          Compress-Archive -Path staging/* -DestinationPath miclip-windows-portable.zip
+
+      - name: Installer (NSIS)
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$ver installer.nsi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/*
+          path: |
+            miclip-windows-portable.zip
+            miclip_*_x64-setup.exe
 
   build-macos:
     runs-on: macos-15-intel
@@ -68,8 +67,6 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Build x86_64 ffmpeg from source
         run: |
@@ -141,29 +138,38 @@ jobs:
           make -j$(sysctl -n hw.ncpu)
           make install
 
-      - name: Merge universal ffmpeg
-        run: |
-          mkdir -p src-tauri/resources/ffmpeg
-          lipo -create ffmpeg-x86-dist/bin/ffmpeg ffmpeg-arm-dist/bin/ffmpeg -output src-tauri/resources/ffmpeg/ffmpeg
-          lipo -info src-tauri/resources/ffmpeg/ffmpeg
-
-      - name: Install frontend deps
-        run: npm install
-
       - name: Build universal app
-        run: npm run tauri build -- --target universal-apple-darwin
-
-      - name: Collect artifacts
         run: |
-          mkdir -p dist
-          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg dist/ || true
-          cp src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz dist/ 2>/dev/null || true
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p staging/ffmpeg
+          lipo -create ffmpeg-x86-dist/bin/ffmpeg ffmpeg-arm-dist/bin/ffmpeg -output staging/ffmpeg/ffmpeg
+          lipo -info staging/ffmpeg/ffmpeg
+          lipo -create target/x86_64-apple-darwin/release/miclip target/aarch64-apple-darwin/release/miclip -output staging/miclip
+          lipo -info staging/miclip
+
+      - name: Bundle app and dmg
+        run: |
+          VER=${GITHUB_REF_NAME#v}
+          APP=miclip.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp staging/miclip "$APP/Contents/MacOS/miclip"
+          mkdir -p "$APP/Contents/MacOS/ffmpeg"
+          cp staging/ffmpeg/ffmpeg "$APP/Contents/MacOS/ffmpeg/ffmpeg"
+          cp icons/icon.icns "$APP/Contents/Resources/miclip.icns"
+          sed "s/0.3.0/$VER/g" Info.plist > "$APP/Contents/Info.plist"
+          codesign --force -s - "$APP"
+
+          mkdir -p dmg-stage
+          cp -R "$APP" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname miclip -srcfolder dmg-stage -ov -format UDZO "miclip_${VER}_universal.dmg"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/*
+          path: miclip_*_universal.dmg
 
   release:
     needs: [build-windows, build-macos]

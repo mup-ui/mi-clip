@@ -33,20 +33,20 @@ pub fn video_fingerprint(settings: &Settings, target: &CaptureTarget) -> String 
     )
 }
 
-pub fn resolve(settings: &Settings, resource_dir: Option<&Path>) -> Option<PathBuf> {
+pub fn resolve(settings: &Settings, exe_dir: Option<&Path>) -> Option<PathBuf> {
     if !settings.ffmpeg_path.is_empty() {
         let p = PathBuf::from(&settings.ffmpeg_path);
         if p.is_file() {
             return Some(p);
         }
     }
-    if let Some(dir) = resource_dir {
+    if let Some(dir) = exe_dir {
         let name = if cfg!(windows) {
             "ffmpeg.exe"
         } else {
             "ffmpeg"
         };
-        let p = dir.join("resources").join("ffmpeg").join(name);
+        let p = dir.join("ffmpeg").join(name);
         if p.is_file() {
             return Some(p);
         }

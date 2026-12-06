@@ -1,6 +1,3 @@
-# frontend is plain static files
-src-tauri/target/
-src-tauri/gen/schemas/
-node_modules/
+/target/
 *.log
 .DS_Store

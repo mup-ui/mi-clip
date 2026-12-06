@@ -171,6 +171,7 @@ impl AudioEngine {
         self.stop = Arc::new(AtomicBool::new(false));
     }
 
+    #[allow(dead_code)]
     pub fn labels(&self) -> Vec<String> {
         self.rings.lock().unwrap().keys().cloned().collect()
     }

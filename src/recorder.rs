@@ -180,6 +180,7 @@ impl Recorder {
         files
     }
 
+    #[allow(dead_code)]
     pub fn segments_ready(&self) -> bool {
         !self.closed_segments().is_empty()
     }

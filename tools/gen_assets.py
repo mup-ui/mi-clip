@@ -13,10 +13,19 @@ def make_icon(size: int) -> Image.Image:
     img = Image.new("RGBA", (BASE, BASE), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rectangle((0, 0, BASE, BASE), fill=BG + (255,))
-    d.rectangle((136, 150, 192, 362), fill=FG + (255,))
-    d.rectangle((320, 150, 376, 362), fill=FG + (255,))
-    d.polygon([(164, 150), (216, 150), (308, 330), (256, 330)], fill=FG + (255,))
-    d.polygon([(296, 150), (348, 150), (256, 330), (204, 330)], fill=FG + (255,))
+
+    # clapper body
+    d.rectangle((110, 262, 402, 400), fill=FG + (255,))
+
+    # clapper top bar, tilted open on the right
+    band = Image.new("RGBA", (BASE, BASE), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(band)
+    bd.polygon([(96, 150), (416, 150), (416, 232), (96, 232)], fill=FG + (255,))
+    bd.polygon([(160, 150), (208, 150), (256, 232), (208, 232)], fill=BG + (255,))
+    bd.polygon([(288, 150), (336, 150), (384, 232), (336, 232)], fill=BG + (255,))
+    band = band.rotate(9, resample=Image.BICUBIC, center=(256, 191))
+    img.alpha_composite(band)
+
     return img.resize((size, size), Image.LANCZOS)
 
 
@@ -89,19 +98,14 @@ def png_bytes(img: Image.Image) -> bytes:
 def main():
     import os
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    icons_dir = os.path.join(root, "src-tauri", "icons")
-    res_dir = os.path.join(root, "src-tauri", "resources")
+    icons_dir = os.path.join(root, "icons")
     os.makedirs(icons_dir, exist_ok=True)
-    os.makedirs(res_dir, exist_ok=True)
 
     i32 = make_icon(32)
     i128 = make_icon(128)
     i256 = make_icon(256)
     i512 = make_icon(512)
 
-    i32.save(os.path.join(icons_dir, "32x32.png"))
-    i128.save(os.path.join(icons_dir, "128x128.png"))
-    i256.save(os.path.join(icons_dir, "128x128@2x.png"))
     i512.save(os.path.join(icons_dir, "icon.png"))
     write_ico(os.path.join(icons_dir, "icon.ico"), [
         (16, png_bytes(make_icon(16))),
@@ -116,9 +120,6 @@ def main():
         "ic08": png_bytes(i256),
         "ic09": png_bytes(i512),
     })
-
-    make_chime(os.path.join(res_dir, "chime.wav"))
-    print("assets written")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1247 @@
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use egui::{Align, Color32, Layout, RichText, Sense, Ui};
+
+use crate::apps::{AppWindow, MonitorInfo};
+use crate::settings::{CaptureMode, Settings, TriggerMode};
+use crate::state::{self, AppEvent, AppState, StatusInfo};
+use crate::tray::{Tray, TrayMsg};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    General,
+    Capture,
+    Audio,
+    Hotkey,
+    Sound,
+    Apps,
+    Clips,
+    Advanced,
+}
+
+impl Pane {
+    fn label(self) -> &'static str {
+        match self {
+            Pane::General => "General",
+            Pane::Capture => "Capture",
+            Pane::Audio => "Audio",
+            Pane::Hotkey => "Hotkey",
+            Pane::Sound => "Clip sound",
+            Pane::Apps => "Apps",
+            Pane::Clips => "Clips",
+            Pane::Advanced => "Advanced",
+        }
+    }
+    const ALL: [Pane; 8] = [
+        Pane::General,
+        Pane::Capture,
+        Pane::Audio,
+        Pane::Hotkey,
+        Pane::Sound,
+        Pane::Apps,
+        Pane::Clips,
+        Pane::Advanced,
+    ];
+}
+
+struct Toast {
+    msg: String,
+    path: Option<String>,
+    err: bool,
+    born: Instant,
+}
+
+pub struct MiclipApp {
+    state: Arc<AppState>,
+    events: Receiver<AppEvent>,
+    tray: Option<Tray>,
+    edit: Settings,
+    dirty: bool,
+    pane: Pane,
+    toasts: Vec<Toast>,
+    capturing_hotkey: bool,
+    show_welcome: bool,
+    lists: Option<Lists>,
+    recents: Vec<PathBuf>,
+    recents_scanned: Instant,
+    theme_applied: String,
+    motion_applied: bool,
+    last_pause_text: String,
+}
+
+#[derive(Clone)]
+struct Lists {
+    monitors: Vec<MonitorInfo>,
+    windows: Vec<AppWindow>,
+    audio: state::AudioDevices,
+}
+
+impl MiclipApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        state: Arc<AppState>,
+        events: Receiver<AppEvent>,
+        tray: Option<Tray>,
+        first_run: bool,
+    ) -> Self {
+        let settings = state.settings.lock().unwrap().clone();
+        let reduce = settings.reduce_motion;
+        let mut app = Self {
+            state,
+            events,
+            tray,
+            edit: settings,
+            dirty: false,
+            pane: Pane::General,
+            toasts: Vec::new(),
+            capturing_hotkey: false,
+            show_welcome: first_run,
+            lists: None,
+            recents: Vec::new(),
+            recents_scanned: Instant::now() - Duration::from_secs(60),
+            theme_applied: String::new(),
+            motion_applied: !reduce,
+            last_pause_text: String::new(),
+        };
+        app.apply_theme(cc.egui_ctx.clone());
+        app
+    }
+
+    fn apply_theme(&mut self, ctx: egui::Context) {
+        let dark = self.edit.theme != "light";
+        let reduce = self.edit.reduce_motion;
+        if self.theme_applied == self.edit.theme && self.motion_applied == !reduce {
+            return;
+        }
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        ctx.style_mut(|style| {
+            style.animation_time = if reduce { 0.0 } else { 0.12 };
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        });
+        self.theme_applied = self.edit.theme.clone();
+        self.motion_applied = !reduce;
+    }
+
+    fn toast(&mut self, msg: impl Into<String>, path: Option<String>, err: bool) {
+        self.toasts.push(Toast {
+            msg: msg.into(),
+            path,
+            err,
+            born: Instant::now(),
+        });
+    }
+
+    fn show_window(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let show_id = tray.show_id.clone();
+        let clip_id = tray.clip_id.clone();
+        let pause_id = tray.pause_id.clone();
+        let quit_id = tray.quit_id.clone();
+        while let Some(msg) = crate::tray::poll() {
+            match msg {
+                TrayMsg::LeftClick => {
+                    Self::show_window(ctx);
+                }
+                TrayMsg::MenuId(id) => {
+                    if id == show_id {
+                        Self::show_window(ctx);
+                    } else if id == clip_id {
+                        self.clip_now();
+                    } else if id == pause_id {
+                        let enabled = {
+                            let mut s = self.state.settings.lock().unwrap();
+                            s.buffer_enabled = !s.buffer_enabled;
+                            s.buffer_enabled
+                        };
+                        self.edit.buffer_enabled = enabled;
+                        let mut s = self.state.settings.lock().unwrap().clone();
+                        s.buffer_enabled = enabled;
+                        let _ = crate::settings::save(&self.state.config_dir, &s);
+                    } else if id == quit_id {
+                        self.state
+                            .quitting
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        let paused = !self.state.settings.lock().unwrap().buffer_enabled;
+        let want = if paused {
+            "Resume buffer".to_string()
+        } else {
+            "Pause buffer".to_string()
+        };
+        if self.last_pause_text != want {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.pause_item.set_text(want.clone());
+            }
+            self.last_pause_text = want;
+        }
+    }
+
+    fn handle_events(&mut self) {
+        while let Ok(ev) = self.events.try_recv() {
+            match ev {
+                AppEvent::ClipSaved(path) => {
+                    self.toast("Clip saved", Some(path), false);
+                }
+                AppEvent::ClipFailed(err) => {
+                    self.toast(err, None, true);
+                }
+                AppEvent::Foreground(fg) => {
+                    if self.edit.notify_on_app_switch {
+                        self.toast(format!("Focused app: {}", fg.app), None, false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_hotkey_capture(&mut self, ctx: &egui::Context) {
+        if !self.capturing_hotkey {
+            return;
+        }
+        let events: Vec<egui::Event> = ctx.input(|i| i.raw.events.clone());
+        for ev in events {
+            match ev {
+                egui::Event::Key {
+                    key,
+                    physical_key: _,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                } => {
+                    if key == egui::Key::Escape {
+                        self.capturing_hotkey = false;
+                        continue;
+                    }
+                    if let Some(tok) = key_token(key) {
+                        let mut spec = String::new();
+                        if modifiers.ctrl {
+                            spec.push_str("Ctrl+");
+                        }
+                        if modifiers.shift {
+                            spec.push_str("Shift+");
+                        }
+                        if modifiers.alt {
+                            spec.push_str("Alt+");
+                        }
+                        spec.push_str(&tok);
+                        self.edit.hotkey = spec;
+                        self.capturing_hotkey = false;
+                        self.dirty = true;
+                    }
+                }
+                egui::Event::Text(t) => {
+                    let c = t.chars().next();
+                    if let Some(c) = c {
+                        if c.is_ascii_digit() {
+                            self.edit.hotkey = format!("Digit{}", c);
+                            self.capturing_hotkey = false;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn status(&self) -> StatusInfo {
+        state::status(&self.state)
+    }
+
+    fn scan_recents(&mut self) {
+        if self.pane != Pane::Clips
+            || self.recents_scanned.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        self.recents_scanned = Instant::now();
+        self.recents = scan_recents(&self.edit.save_dir);
+    }
+
+    fn clip_now(&mut self) {
+        let st = self.state.clone();
+        let dur = self.edit.buffer_secs as f64;
+        std::thread::spawn(move || {
+            if let Err(e) = state::perform_clip(&st, dur) {
+                let _ = st.events.send(AppEvent::ClipFailed(e));
+            }
+        });
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = state::apply_settings(&self.state, self.edit.clone()) {
+            self.toast(e, None, true);
+            return;
+        }
+        if self.edit.autostart != crate::autostart::is_enabled() {
+            if let Err(e) = crate::autostart::set(self.edit.autostart) {
+                self.edit.autostart = !self.edit.autostart;
+                self.toast(format!("autostart: {}", e), None, true);
+            }
+        }
+        self.dirty = false;
+        self.toast("Settings saved", None, false);
+    }
+}
+
+fn scan_recents(dir: &str) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = rd
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| {
+            matches!(
+                e.path().extension().and_then(|x| x.to_str()),
+                Some("mp4") | Some("mkv") | Some("mov") | Some("webm")
+            )
+        })
+        .filter_map(|e| {
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((e.path(), mtime))
+        })
+        .collect();
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.into_iter().take(12).map(|(p, _)| p).collect()
+}
+
+fn key_token(key: egui::Key) -> Option<String> {
+    use egui::Key as K;
+    let s = match key {
+        K::A => "KeyA",
+        K::B => "KeyB",
+        K::C => "KeyC",
+        K::D => "KeyD",
+        K::E => "KeyE",
+        K::F => "KeyF",
+        K::G => "KeyG",
+        K::H => "KeyH",
+        K::I => "KeyI",
+        K::J => "KeyJ",
+        K::K => "KeyK",
+        K::L => "KeyL",
+        K::M => "KeyM",
+        K::N => "KeyN",
+        K::O => "KeyO",
+        K::P => "KeyP",
+        K::Q => "KeyQ",
+        K::R => "KeyR",
+        K::S => "KeyS",
+        K::T => "KeyT",
+        K::U => "KeyU",
+        K::V => "KeyV",
+        K::W => "KeyW",
+        K::X => "KeyX",
+        K::Y => "KeyY",
+        K::Z => "KeyZ",
+        K::F1 => "F1",
+        K::F2 => "F2",
+        K::F3 => "F3",
+        K::F4 => "F4",
+        K::F5 => "F5",
+        K::F6 => "F6",
+        K::F7 => "F7",
+        K::F8 => "F8",
+        K::F9 => "F9",
+        K::F10 => "F10",
+        K::F11 => "F11",
+        K::F12 => "F12",
+        K::F13 => "F13",
+        K::F14 => "F14",
+        K::F15 => "F15",
+        K::F16 => "F16",
+        K::F17 => "F17",
+        K::F18 => "F18",
+        K::F19 => "F19",
+        K::F20 => "F20",
+        K::Space => "Space",
+        K::ArrowUp => "ArrowUp",
+        K::ArrowDown => "ArrowDown",
+        K::ArrowLeft => "ArrowLeft",
+        K::ArrowRight => "ArrowRight",
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+fn pretty_hotkey(spec: &str) -> String {
+    spec.split('+')
+        .map(|t| {
+            if let Some(c) = t.strip_prefix("Key") {
+                c.to_string()
+            } else if let Some(c) = t.strip_prefix("Digit") {
+                c.to_string()
+            } else {
+                t.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+        .to_uppercase()
+}
+
+fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            add(ui);
+        });
+    });
+}
+
+fn dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+impl eframe::App for MiclipApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_theme(ctx.clone());
+        self.handle_tray(ctx);
+        self.handle_events();
+        self.handle_hotkey_capture(ctx);
+
+        let quitting = self
+            .state
+            .quitting
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if quitting {
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            diag_log("window hidden to tray");
+        }
+
+        self.scan_recents();
+
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("miclip").strong().size(15.0));
+                ui.separator();
+                let st = self.status();
+                let (color, text) = if !st.ffmpeg_found {
+                    (Color32::from_rgb(229, 72, 77), "ffmpeg not found".to_string())
+                } else if let Some(e) = &st.error {
+                    (Color32::from_rgb(229, 72, 77), e.clone())
+                } else if !st.buffering {
+                    (Color32::from_rgb(230, 162, 60), "buffer paused".to_string())
+                } else {
+                    (
+                        Color32::from_rgb(48, 164, 108),
+                        format!(
+                            "ready, {}s buffered | {}",
+                            st.available_secs as i32,
+                            if st.current_app.is_empty() {
+                                "no app focused"
+                            } else {
+                                &st.current_app
+                            }
+                        ),
+                    )
+                };
+                dot(ui, color);
+                ui.label(RichText::new(text).weak());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(self.dirty, egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        self.save();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        if self.show_welcome {
+            self.welcome_ui(ctx);
+        } else {
+            egui::SidePanel::left("nav")
+                .exact_width(150.0)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add_space(8.0);
+                    for pane in Pane::ALL {
+                        if ui
+                            .selectable_label(self.pane == pane, pane.label())
+                            .clicked()
+                        {
+                            self.pane = pane;
+                        }
+                    }
+                });
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| match self.pane {
+                    Pane::General => self.general_ui(ui),
+                    Pane::Capture => self.capture_ui(ui),
+                    Pane::Audio => self.audio_ui(ui),
+                    Pane::Hotkey => self.hotkey_ui(ui),
+                    Pane::Sound => self.sound_ui(ui),
+                    Pane::Apps => self.apps_ui(ui),
+                    Pane::Clips => self.clips_ui(ui),
+                    Pane::Advanced => self.advanced_ui(ui),
+                });
+            });
+        }
+
+        self.toasts_ui(ctx);
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+fn diag_log(msg: &str) {
+    crate::diag::log(msg);
+}
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).strong().small());
+    ui.separator();
+}
+
+impl MiclipApp {
+    fn welcome_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                ui.heading(RichText::new("miclip").strong().size(28.0));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Replay clipping that stays out of your way.").weak(),
+                );
+                ui.add_space(24.0);
+                ui.set_max_width(420.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("1. It is already recording.").strong());
+                    ui.label(
+                        RichText::new("miclip keeps a rolling buffer of your screen in the background.").weak(),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "2. Press {} to save a clip of the last {} seconds.",
+                            pretty_hotkey(&self.edit.hotkey),
+                            self.edit.buffer_secs
+                        ))
+                        .strong(),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("3. Tune everything later in these settings. miclip lives in your tray.")
+                            .strong(),
+                    );
+                });
+                ui.add_space(28.0);
+                if ui
+                    .add(egui::Button::new(RichText::new("Start clipping").strong()))
+                    .clicked()
+                {
+                    self.show_welcome = false;
+                    self.edit.first_run_done = true;
+                    let mut s = self.edit.clone();
+                    s.first_run_done = true;
+                    if let Err(e) = crate::settings::save(&self.state.config_dir, &s) {
+                        self.toast(e, None, true);
+                    }
+                    *self.state.settings.lock().unwrap() = s;
+                }
+            });
+        });
+    }
+
+    fn general_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Clips");
+        row(ui, "Clip length (seconds before the press)", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.edit.buffer_secs)
+                    .range(5..=600)
+                    .speed(1),
+            );
+        });
+        row(ui, "Max clip length (hold mode)", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.edit.max_clip_secs)
+                    .range(30..=1800)
+                    .speed(1),
+            );
+        });
+        row(ui, "Replay buffer", |ui| {
+            let on = self.edit.buffer_enabled;
+            if ui
+                .button(if on { "Recording" } else { "Paused" })
+                .clicked()
+            {
+                self.edit.buffer_enabled = !on;
+                self.dirty = true;
+            }
+        });
+        section(ui, "Storage");
+        row(ui, "Save clips to", |ui| {
+            if ui.button("Browse").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.edit.save_dir = dir.to_string_lossy().into_owned();
+                    self.dirty = true;
+                }
+            }
+            if ui.button("Open").clicked() {
+                let _ = open::that(&self.edit.save_dir);
+            }
+        });
+        row(ui, "", |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.edit.save_dir)
+                        .desired_width(380.0),
+                )
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+        row(ui, "File name pattern", |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.edit.filename_pattern)
+                        .desired_width(220.0),
+                )
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+        ui.label(
+            RichText::new("Placeholders: {date} {time} {app}").weak().small(),
+        );
+        section(ui, "Startup");
+        row(ui, "Start with Windows", |ui| {
+            if ui.checkbox(&mut self.edit.autostart, "").changed() {
+                self.dirty = true;
+            }
+        });
+    }
+
+    fn capture_ui(&mut self, ui: &mut Ui) {
+        let lists = self.lists();
+        let lists_ref = lists.as_ref();
+        section(ui, "Source");
+        row(ui, "Capture", |ui| {
+            egui::ComboBox::from_id_salt("capture-mode")
+                .selected_text(match self.edit.capture_mode {
+                    CaptureMode::Monitor => "Whole monitor",
+                    CaptureMode::FocusedApp => "Focused app window",
+                    CaptureMode::SpecificWindow => "A specific window",
+                })
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(160.0);
+                    ui.selectable_value(
+                        &mut self.edit.capture_mode,
+                        CaptureMode::Monitor,
+                        "Whole monitor",
+                    );
+                    ui.selectable_value(
+                        &mut self.edit.capture_mode,
+                        CaptureMode::FocusedApp,
+                        "Focused app window",
+                    );
+                    ui.selectable_value(
+                        &mut self.edit.capture_mode,
+                        CaptureMode::SpecificWindow,
+                        "A specific window",
+                    );
+                });
+        });
+        if self.edit.capture_mode == CaptureMode::Monitor {
+            row(ui, "Monitor", |ui| {
+                egui::ComboBox::from_id_salt("monitor")
+                    .selected_text(monitor_label(lists_ref, self.edit.monitor_index))
+                    .show_ui(ui, |ui| {
+                        if let Some(l) = lists_ref {
+                            for m in &l.monitors {
+                                ui.selectable_value(
+                                    &mut self.edit.monitor_index,
+                                    m.index,
+                                    monitor_text(m),
+                                );
+                            }
+                        }
+                    });
+            });
+        }
+        if self.edit.capture_mode == CaptureMode::SpecificWindow {
+            row(ui, "Window", |ui| {
+                egui::ComboBox::from_id_salt("window")
+                    .selected_text(window_label(lists_ref, &self.edit.specific_window_title))
+                    .show_ui(ui, |ui| {
+                        if let Some(l) = lists_ref {
+                            for w in &l.windows {
+                                ui.selectable_value(
+                                    &mut self.edit.specific_window_title,
+                                    w.title.clone(),
+                                    window_text(w),
+                                );
+                            }
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new("Window capture needs Windows. On macOS the focused app clips its monitor.")
+                    .weak()
+                    .small(),
+            );
+        }
+        section(ui, "Video quality");
+        row(ui, "Frame rate", |ui| {
+            egui::ComboBox::from_id_salt("fps")
+                .selected_text(format!("{} fps", self.edit.fps))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(80.0);
+                    for f in [15u32, 24, 30, 60] {
+                        ui.selectable_value(&mut self.edit.fps, f, format!("{} fps", f));
+                    }
+                });
+        });
+        let crf_label = {
+            let v = self.edit.crf;
+            let label = if v <= 18 {
+                "high"
+            } else if v <= 23 {
+                "balanced"
+            } else if v <= 28 {
+                "small files"
+            } else {
+                "lowest"
+            };
+            format!("{} ({})", v, label)
+        };
+        row(ui, "Quality (higher is better, bigger files)", |ui| {
+            ui.add(egui::Slider::new(&mut self.edit.crf, 14..=34));
+            ui.label(RichText::new(crf_label).weak().small());
+        });
+        row(ui, "Resolution", |ui| {
+            egui::ComboBox::from_id_salt("scale")
+                .selected_text(if self.edit.scale_percent == 100 {
+                    "Native".to_string()
+                } else {
+                    format!("{}%", self.edit.scale_percent)
+                })
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(80.0);
+                    for s in [100u32, 75, 50] {
+                        ui.selectable_value(&mut self.edit.scale_percent, s, scale_text(s));
+                    }
+                });
+        });
+        row(ui, "Record mouse cursor", |ui| {
+            if ui.checkbox(&mut self.edit.draw_mouse, "").changed() {
+                self.dirty = true;
+            }
+        });
+        row(ui, "Hardware encoding (uses your GPU encoder)", |ui| {
+            if ui.checkbox(&mut self.edit.hardware_encode, "").changed() {
+                self.dirty = true;
+            }
+        });
+    }
+
+    fn audio_ui(&mut self, ui: &mut Ui) {
+        let lists = self.lists();
+        let lists_ref = lists.as_ref();
+        section(ui, "Sources");
+        row(ui, "System sound", |ui| {
+            if ui.checkbox(&mut self.edit.system_audio, "").changed() {
+                self.dirty = true;
+            }
+        });
+        if self.edit.system_audio {
+            row(ui, "System audio source", |ui| {
+                egui::ComboBox::from_id_salt("sys-device")
+                    .selected_text(device_label(
+                        &self.edit.system_device,
+                        self.edit.system_device.is_empty(),
+                    ))
+                    .show_ui(ui, |ui| {
+                        if let Some(l) = lists_ref {
+                            let opts = if l.audio.platform == "windows" {
+                                &l.audio.outputs
+                            } else {
+                                &l.audio.inputs
+                            };
+                            ui.selectable_value(
+                                &mut self.edit.system_device,
+                                String::new(),
+                                "Default",
+                            );
+                            for n in opts {
+                                ui.selectable_value(
+                                    &mut self.edit.system_device,
+                                    n.clone(),
+                                    n.clone(),
+                                );
+                            }
+                        }
+                    });
+            });
+            if lists_ref.map(|l| l.audio.platform.as_str()) == Some("macos") {
+                ui.label(
+                    RichText::new("On macOS, system sound needs a loopback device like BlackHole.")
+                        .weak()
+                        .small(),
+                );
+            }
+        }
+        row(ui, "Microphone", |ui| {
+            if ui.checkbox(&mut self.edit.mic_audio, "").changed() {
+                self.dirty = true;
+            }
+        });
+        if self.edit.mic_audio {
+            row(ui, "Microphone source", |ui| {
+                egui::ComboBox::from_id_salt("mic-device")
+                    .selected_text(device_label(
+                        &self.edit.mic_device,
+                        self.edit.mic_device.is_empty(),
+                    ))
+                    .show_ui(ui, |ui| {
+                        if let Some(l) = lists_ref {
+                            ui.selectable_value(
+                                &mut self.edit.mic_device,
+                                String::new(),
+                                "Default",
+                            );
+                            for n in &l.audio.inputs {
+                                ui.selectable_value(
+                                    &mut self.edit.mic_device,
+                                    n.clone(),
+                                    n.clone(),
+                                );
+                            }
+                        }
+                    });
+            });
+        }
+        row(ui, "Focus audio on app (Windows)", |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.edit.app_audio_process)
+                        .hint_text("e.g. spotify")
+                        .desired_width(160.0),
+                )
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+        section(ui, "Encoding");
+        row(ui, "Audio bitrate", |ui| {
+            egui::ComboBox::from_id_salt("a-bitrate")
+                .selected_text(format!("{} kbps", self.edit.audio_bitrate_kbps))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(90.0);
+                    for b in [96u32, 128, 192, 320] {
+                        ui.selectable_value(
+                            &mut self.edit.audio_bitrate_kbps,
+                            b,
+                            format!("{} kbps", b),
+                        );
+                    }
+                });
+        });
+        row(ui, "Separate mic track", |ui| {
+            if ui.checkbox(&mut self.edit.separate_audio_tracks, "").changed() {
+                self.dirty = true;
+            }
+        });
+        ui.label(
+            RichText::new("Keeps mic and system sound on two tracks instead of mixed into one.")
+                .weak()
+                .small(),
+        );
+    }
+
+    fn hotkey_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Trigger");
+        row(ui, "Clip hotkey", |ui| {
+            let label = if self.capturing_hotkey {
+                "press keys...".to_string()
+            } else {
+                pretty_hotkey(&self.edit.hotkey)
+            };
+            if ui
+                .add(egui::Button::new(RichText::new(label).strong()))
+                .clicked()
+            {
+                self.capturing_hotkey = !self.capturing_hotkey;
+            }
+        });
+        ui.label(
+            RichText::new("Click, then press any key combo. Esc cancels.")
+                .weak()
+                .small(),
+        );
+        row(ui, "Trigger mode", |ui| {
+            egui::ComboBox::from_id_salt("trigger")
+                .selected_text(match self.edit.trigger_mode {
+                    TriggerMode::Tap => "Tap to clip",
+                    TriggerMode::Hold => "Hold to clip",
+                })
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(120.0);
+                    ui.selectable_value(
+                        &mut self.edit.trigger_mode,
+                        TriggerMode::Tap,
+                        "Tap to clip",
+                    );
+                    ui.selectable_value(
+                        &mut self.edit.trigger_mode,
+                        TriggerMode::Hold,
+                        "Hold to clip",
+                    );
+                });
+        });
+        ui.label(
+            RichText::new("In hold mode a quick tap still clips the last N seconds. Holding adds extra time.")
+                .weak()
+                .small(),
+        );
+        section(ui, "Test");
+        row(ui, "Try it now", |ui| {
+            if ui.button("Clip now").clicked() {
+                self.clip_now();
+            }
+        });
+    }
+
+    fn sound_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Clip sound");
+        row(ui, "Play sound on clip", |ui| {
+            if ui.checkbox(&mut self.edit.sound_enabled, "").changed() {
+                self.dirty = true;
+            }
+        });
+        row(ui, "Volume", |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.edit.sound_volume, 0.0..=1.0)
+                    .custom_formatter(|v, _| format!("{}%", (v * 100.0) as i32)),
+            );
+        });
+        row(ui, "Sound file", |ui| {
+            if ui.button("Browse").clicked() {
+                if let Some(f) = rfd::FileDialog::new()
+                    .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
+                    .pick_file()
+                {
+                    self.edit.sound_path = f.to_string_lossy().into_owned();
+                    self.dirty = true;
+                }
+            }
+        });
+        row(ui, "", |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.edit.sound_path)
+                        .hint_text("empty = built-in chime")
+                        .desired_width(300.0),
+                )
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+        row(ui, "Preview", |ui| {
+            if ui.button("Play").clicked() {
+                let res = crate::sound::play(
+                    if self.edit.sound_path.is_empty() {
+                        None
+                    } else {
+                        Some(&self.edit.sound_path)
+                    },
+                    self.edit.sound_volume,
+                );
+                if let Err(e) = res {
+                    self.toast(e, None, true);
+                }
+            }
+        });
+    }
+
+    fn apps_ui(&mut self, ui: &mut Ui) {
+        let lists = self.lists();
+        let lists_ref = lists.as_ref();
+        section(ui, "Watched apps");
+        ui.label(
+            RichText::new("Tick an app to focus the clip on its window while you are using it.")
+                .weak()
+                .small(),
+        );
+        ui.add_space(4.0);
+        if let Some(l) = lists_ref {
+            let mut seen = std::collections::HashSet::new();
+            egui::ScrollArea::vertical()
+                .id_salt("watch-list")
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for w in &l.windows {
+                        let key = w.app.to_lowercase();
+                        if w.app.is_empty() || !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        let watched = self
+                            .edit
+                            .watched_apps
+                            .iter()
+                            .position(|a| a.name.to_lowercase() == key);
+                        let mut checked = watched
+                            .map(|i| self.edit.watched_apps[i].focus_capture)
+                            .unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if let Some(i) = watched {
+                                    self.edit.watched_apps[i].focus_capture = checked;
+                                } else if checked {
+                                    self.edit.watched_apps.push(
+                                        crate::settings::WatchedApp::new(&w.app, true),
+                                    );
+                                }
+                                self.dirty = true;
+                            }
+                            ui.label(RichText::new(&w.app).strong());
+                            ui.label(
+                                RichText::new(&w.title).weak().small(),
+                            );
+                        });
+                    }
+                });
+        } else {
+            ui.label(RichText::new("Loading apps...").weak());
+        }
+        if ui.button("Refresh list").clicked() {
+            self.lists = None;
+            let _ = self.lists();
+        }
+        ui.add_space(6.0);
+        if ui.checkbox(&mut self.edit.notify_on_app_switch, "").changed() {
+            self.dirty = true;
+        }
+        ui.label(
+            RichText::new("Notify when the focused app changes").weak().small(),
+        );
+    }
+
+    fn clips_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Recent clips");
+        if self.recents.is_empty() {
+            ui.label(
+                RichText::new("No clips yet. Press your hotkey to save one.")
+                    .weak(),
+            );
+        } else {
+            let recents = self.recents.clone();
+            for path in recents {
+                ui.horizontal(|ui| {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ui.label(name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Open").clicked() {
+                            let p = path.clone();
+                            std::thread::spawn(move || {
+                                let _ = open::that(p);
+                            });
+                        }
+                        if ui.small_button("Folder").clicked() {
+                            if let Some(dir) = path.parent().map(|d| d.to_path_buf()) {
+                                let _ = open::that(dir);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        section(ui, "Folder");
+        row(ui, "Clips are saved to", |ui| {
+            if ui.button("Open folder").clicked() {
+                let _ = open::that(&self.edit.save_dir);
+            }
+        });
+    }
+
+    fn advanced_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Appearance");
+        row(ui, "Theme", |ui| {
+            if ui
+                .selectable_label(self.edit.theme != "light", "Dark")
+                .clicked()
+            {
+                self.edit.theme = "dark".into();
+                self.dirty = true;
+            }
+            if ui
+                .selectable_label(self.edit.theme == "light", "Light")
+                .clicked()
+            {
+                self.edit.theme = "light".into();
+                self.dirty = true;
+            }
+        });
+        row(ui, "Reduce animations", |ui| {
+            if ui.checkbox(&mut self.edit.reduce_motion, "").changed() {
+                self.dirty = true;
+            }
+        });
+        section(ui, "Recording");
+        row(ui, "Frame-exact clips", |ui| {
+            if ui.checkbox(&mut self.edit.precise_trim, "").changed() {
+                self.dirty = true;
+            }
+        });
+        ui.label(
+            RichText::new("Re-encodes the clip so the length is exact. Off is instant but can be off by a second.")
+                .weak()
+                .small(),
+        );
+        row(ui, "Segment length", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.edit.segment_secs)
+                    .range(1..=10)
+                    .speed(1),
+            );
+        });
+        section(ui, "ffmpeg");
+        row(ui, "ffmpeg path", |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.edit.ffmpeg_path)
+                        .hint_text("empty = bundled or PATH")
+                        .desired_width(300.0),
+                )
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+        let st = self.status();
+        if !st.ffmpeg_found {
+            ui.label(
+                RichText::new("ffmpeg was not found. Bundle it with a release build or install ffmpeg.")
+                    .weak()
+                    .small(),
+            );
+        }
+    }
+
+    fn lists(&mut self) -> Option<Lists> {
+        if self.lists.is_none() {
+            let monitors = crate::apps::monitors();
+            let windows = crate::apps::windows_list();
+            let audio = state::audio_devices();
+            self.lists = Some(Lists {
+                monitors,
+                windows,
+                audio,
+            });
+        }
+        self.lists.clone()
+    }
+
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        self.toasts
+            .retain(|t| t.born.elapsed() < Duration::from_secs(4));
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+            .show(ctx, |ui| {
+                let toasts: Vec<(String, Option<String>, bool)> = self
+                    .toasts
+                    .iter()
+                    .map(|t| (t.msg.clone(), t.path.clone(), t.err))
+                    .collect();
+                for (msg, path, err) in toasts {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(200.0);
+                        ui.label(if err {
+                            RichText::new(&msg).color(Color32::from_rgb(229, 72, 77))
+                        } else {
+                            RichText::new(&msg)
+                        });
+                        if let Some(p) = &path {
+                            ui.label(RichText::new(p).weak().small());
+                        }
+                    });
+                }
+            });
+    }
+}
+
+fn monitor_text(m: &MonitorInfo) -> String {
+    if m.width > 0 {
+        format!("{} ({}x{})", m.name, m.width, m.height)
+    } else {
+        m.name.clone()
+    }
+}
+
+fn monitor_label(lists: Option<&Lists>, index: usize) -> String {
+    lists
+        .and_then(|l| l.monitors.iter().find(|m| m.index == index))
+        .map(monitor_text)
+        .unwrap_or_else(|| format!("Monitor {}", index + 1))
+}
+
+fn window_text(w: &AppWindow) -> String {
+    format!("{}: {}", w.app, w.title)
+}
+
+fn window_label(lists: Option<&Lists>, title: &str) -> String {
+    if title.is_empty() {
+        return "Pick a window".to_string();
+    }
+    lists
+        .and_then(|l| l.windows.iter().find(|w| w.title == title))
+        .map(window_text)
+        .unwrap_or_else(|| title.to_string())
+}
+
+fn device_label(device: &str, empty: bool) -> String {
+    if empty {
+        return "Default".to_string();
+    }
+    device.to_string()
+}
+
+fn scale_text(s: u32) -> String {
+    if s == 100 {
+        "Native".to_string()
+    } else {
+        format!("{}%", s)
+    }
+}

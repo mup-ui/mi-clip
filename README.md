@@ -1,51 +1,70 @@
-# mi-clip
+# miclip
 
-Lightweight replay clipping for Windows and macOS, like Medal but local: no account, no uploads, no connectors. miclip keeps a rolling buffer of your screen (or a single app window) and saves a clip of the last N seconds when you press the clip hotkey.
+Clip the last 30 seconds of your screen with one key press.
+
+miclip records your screen in the background the whole time. When something
+happens, you hit your hotkey (F2 by default) and the last 30 seconds get saved
+as a clip. That's it. It sits in your tray, out of the way.
+
+No account. No ads. No bloat. It works on Windows and macOS.
 
 ## How it works
 
-- A tiny ffmpeg process records the screen in short segments while miclip runs, so clipping is instant and the buffer only costs a few percent of CPU at default settings.
-- Audio (system sound and/or microphone) is captured in Rust into a bounded in-memory buffer and muxed into the clip when you press the hotkey.
-- Clips are saved as MP4 (H.264 + AAC) to a folder you choose.
+1. miclip starts with your PC (optional) and quietly keeps a rolling buffer of
+   your screen.
+2. Something happens in your game, on a call, wherever.
+3. Press F2. The clip is saved to your videos folder and you hear a little
+   sound so you know it worked.
+
+Hold the hotkey instead of tapping it and the clip keeps going as long as you
+hold, up to a max length you set.
 
 ## Features
 
-- **Hotkey** (default `F2`, combos like `Ctrl+Shift+X` work too)
-- **Tap or hold trigger**: tap clips the last 30s; in hold mode, holding the key keeps recording and adds that time to the clip
-- **Clip sound**: built-in chime, or your own sound file, with volume control
-- **Capture modes**: whole monitor, the focused app window, or a specific window (window capture is Windows only; on macOS the focused app clips its monitor)
-- **App detection**: miclip lists your open apps and you can tick the ones it should focus on; it follows you between watched apps
-- **Audio**: system sound, microphone, both, or per-app audio focus (Windows 10 2004+); separate mic track option
-- **Quality control**: fps, quality slider, resolution scale, hardware encoding (NVidia NVENC on Windows, VideoToolbox on macOS), audio bitrate
-- **Everything local**: settings live in a JSON file in your config folder, no account
+- Replay buffer: always recording, clip the past
+- Tap to clip, or hold to extend
+- Capture a whole monitor, the focused app, or a specific window
+- System sound, microphone, or both, with per-app audio on Windows
+- Hardware encoding when your GPU supports it
+- Frame rate, quality, and resolution controls
+- Custom clip sound and volume, or the built-in chime
+- Custom save folder and file name patterns ({date} {time} {app})
+- Watched apps: focus the clip on an app's window automatically
+- Recent clips list with one-click open
+- Start with Windows
+- Dark and light theme
+- Pause the buffer from the tray when you don't want it running
 
-## Downloads
+## Install
 
-Prebuilt installers and portable builds are attached to [GitHub Releases](../../releases) for:
+Grab the latest installer from
+[Releases](https://github.com/mup-ui/mi-clip/releases):
 
-- Windows 10/11 x64 (NSIS installer + portable zip)
-- macOS 11+ (dmg for Apple Silicon and Intel)
+- Windows: `miclip_x.y.z_x64-setup.exe` (or the portable zip if you don't want
+  an installer)
+- macOS: `miclip_x.y.z_universal.dmg` (works on Intel and Apple Silicon)
 
-The releases bundle ffmpeg, so nothing else needs to be installed.
+ffmpeg is bundled, you don't need to install anything else.
 
-To build one yourself, push a tag like `v0.1.0` and the release workflow attaches the artifacts, or run:
+## Hotkey
+
+Default is F2. Click the hotkey box in the Hotkey tab and press whatever combo
+you want. Tap or hold behavior is a setting.
+
+## Why native?
+
+There is no web browser inside this app. The window is plain native Rust, so
+there is no WebView2, no GPU compositing weirdness on dual-GPU laptops, and no
+"gray screen that doesn't respond". If something ever does go wrong, check the
+log at `%APPDATA%\miclip\miclip.log` (Windows) or `~/.config/miclip/miclip.log`
+(macOS and Linux).
+
+## Building from source
+
+You need Rust. On Windows, put `ffmpeg.exe` next to the built exe in a
+`ffmpeg/` folder (or have ffmpeg on your PATH). On macOS, ffmpeg is picked up
+from the app bundle or PATH.
 
 ```
-npm install
-npm run tauri build
+cargo build --release
 ```
-
-## macOS notes
-
-- Screen and audio capture need permissions: System Settings > Privacy & Security > Screen Recording, and Microphone if you use it.
-- Capturing desktop audio on macOS needs a virtual loopback device such as [BlackHole](https://existential.audio/blackhole/). Install it, then pick it as the "System audio source" in miclip's Audio settings.
-
-## Development
-
-- Frontend: plain HTML/CSS/JS in `src/` (no framework, no build step)
-- Backend: Rust + Tauri 2 in `src-tauri/`
-- `tools/gen_assets.py` regenerates the icons and the default chime
-
-## License
-
-See [LICENSE](LICENSE).

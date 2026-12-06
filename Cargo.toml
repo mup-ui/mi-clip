@@ -1,21 +1,14 @@
 [package]
 name = "miclip"
-version = "0.2.1"
-description = "Lightweight replay clipping"
+version = "0.3.0"
+description = "Clip the last 30 seconds of your screen with one key press"
 edition = "2021"
 rust-version = "1.77"
 
-[lib]
-name = "miclip_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
-
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+winresource = "0.1"
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 global-hotkey = "0.10"
@@ -23,11 +16,16 @@ cpal = "0.18"
 rodio = "0.23"
 xcap = "0.9"
 hound = "3"
+eframe = "0.29"
+rfd = "0.15"
+tray-icon = "0.19"
+image = { version = "0.25", default-features = false, features = ["png"] }
+open = "5"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
+winreg = "0.55"
 windows = { version = "0.101", features = [
-  
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
