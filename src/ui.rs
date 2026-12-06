@@ -66,6 +66,8 @@ pub struct MiclipApp {
     capturing_hotkey: bool,
     show_welcome: bool,
     lists: Option<Lists>,
+    lists_rx: Receiver<Lists>,
+    lists_loading: bool,
     recents: Vec<PathBuf>,
     recents_scanned: Instant,
     theme_applied: String,
@@ -90,6 +92,8 @@ impl MiclipApp {
     ) -> Self {
         let settings = state.settings.lock().unwrap().clone();
         let reduce = settings.reduce_motion;
+        let (lists_tx, lists_rx) = std::sync::mpsc::channel();
+        spawn_lists_load(lists_tx);
         let mut app = Self {
             state,
             events,
@@ -101,6 +105,8 @@ impl MiclipApp {
             capturing_hotkey: false,
             show_welcome: first_run,
             lists: None,
+            lists_rx,
+            lists_loading: true,
             recents: Vec::new(),
             recents_scanned: Instant::now() - Duration::from_secs(60),
             theme_applied: String::new(),
@@ -125,6 +131,7 @@ impl MiclipApp {
         ctx.style_mut(|style| {
             style.animation_time = if reduce { 0.0 } else { 0.12 };
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.interaction.selectable_labels = false;
         });
         self.theme_applied = self.edit.theme.clone();
         self.motion_applied = !reduce;
@@ -142,6 +149,13 @@ impl MiclipApp {
     fn show_window(ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn poll_lists(&mut self) {
+        if let Ok(l) = self.lists_rx.try_recv() {
+            self.lists = Some(l);
+            self.lists_loading = false;
+        }
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
@@ -419,6 +433,7 @@ fn dot(ui: &mut Ui, color: Color32) {
 impl eframe::App for MiclipApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx.clone());
+        self.poll_lists();
         self.handle_tray(ctx);
         self.handle_events();
         self.handle_hotkey_capture(ctx);
@@ -517,6 +532,17 @@ impl eframe::App for MiclipApp {
 
 fn diag_log(msg: &str) {
     crate::diag::log(msg);
+}
+
+fn spawn_lists_load(tx: std::sync::mpsc::Sender<Lists>) {
+    std::thread::spawn(move || {
+        let lists = Lists {
+            monitors: crate::apps::monitors(),
+            windows: crate::apps::windows_list(),
+            audio: state::audio_devices(),
+        };
+        let _ = tx.send(lists);
+    });
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -1042,7 +1068,7 @@ impl MiclipApp {
         }
         if ui.button("Refresh list").clicked() {
             self.lists = None;
-            let _ = self.lists();
+            self.request_lists();
         }
         ui.add_space(6.0);
         if ui.checkbox(&mut self.edit.notify_on_app_switch, "").changed() {
@@ -1159,16 +1185,19 @@ impl MiclipApp {
 
     fn lists(&mut self) -> Option<Lists> {
         if self.lists.is_none() {
-            let monitors = crate::apps::monitors();
-            let windows = crate::apps::windows_list();
-            let audio = state::audio_devices();
-            self.lists = Some(Lists {
-                monitors,
-                windows,
-                audio,
-            });
+            self.request_lists();
         }
         self.lists.clone()
+    }
+
+    fn request_lists(&mut self) {
+        if self.lists_loading {
+            return;
+        }
+        self.lists_loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lists_rx = rx;
+        spawn_lists_load(tx);
     }
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
