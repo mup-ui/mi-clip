@@ -111,7 +111,7 @@ impl Default for Settings {
             theme: "dark".to_string(),
             accent: "red".to_string(),
             reduce_motion: false,
-            disable_gpu: false,
+            disable_gpu: true,
             first_run_done: false,
         }
     }

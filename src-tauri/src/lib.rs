@@ -420,6 +420,10 @@ pub fn run() {
     install_panic_hook();
     diag::set_path(diag_dir().join("miclip.log"));
     diag::log("starting miclip");
+    match tauri::webview_version() {
+        Ok(v) => diag::log(&format!("webview2 {}", v)),
+        Err(e) => diag::log(&format!("webview2 version unavailable: {}", e)),
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -504,12 +508,15 @@ pub fn run() {
             }
             let app_for_load = app.handle().clone();
             win_builder = win_builder.on_page_load(move |_webview, payload| {
-                if payload.event() == tauri::webview::PageLoadEvent::Finished && first_run {
-                    if let Some(w) = app_for_load.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.set_focus();
+                if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                    diag::log("page load finished");
+                    if first_run {
+                        if let Some(w) = app_for_load.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                        diag::log("shown: first run");
                     }
-                    diag::log("shown: first run");
                 }
             });
             let window = win_builder.build()?;
