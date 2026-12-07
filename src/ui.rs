@@ -240,7 +240,8 @@ impl MiclipApp {
         if self.theme_applied == self.edit.theme && self.motion_applied == !reduce {
             return;
         }
-        let visuals = if dark {
+        #[allow(unused_mut)]
+        let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
