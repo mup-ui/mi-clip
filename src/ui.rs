@@ -251,8 +251,12 @@ impl MiclipApp {
         {
             let r = egui::Rounding::same(6.0);
             visuals.window_rounding = r;
-            visuals.widgets.rounding = r;
             visuals.menu_rounding = r;
+            visuals.widgets.noninteractive.rounding = r;
+            visuals.widgets.inactive.rounding = r;
+            visuals.widgets.hovered.rounding = r;
+            visuals.widgets.active.rounding = r;
+            visuals.widgets.open.rounding = r;
             let accent = if dark {
                 Color32::from_rgb(90, 150, 250)
             } else {

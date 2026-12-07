@@ -188,7 +188,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libgtk-3-dev libglib2.0-dev libasound2-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libssl-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
+            libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev
 
       - name: Build
         run: cargo build --release
