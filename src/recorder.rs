@@ -130,7 +130,8 @@ impl Recorder {
 
         // linux: read the pulse monitor into the same recording so the
         // segments carry system sound and clips get it for free
-        let audio_input: Option<String> = None;
+        #[allow(unused_mut)]
+        let mut audio_input: Option<String> = None;
         #[cfg(target_os = "linux")]
         if settings.system_audio {
             match ffmpeg::pulse_monitor_source() {
