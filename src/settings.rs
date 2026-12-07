@@ -73,6 +73,8 @@ pub struct Settings {
     pub reduce_motion: bool,
     pub first_run_done: bool,
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -107,13 +109,16 @@ impl Default for Settings {
             watched_apps: Vec::new(),
             notify_on_app_switch: true,
             precise_trim: true,
-            segment_secs: 2,
+            // short segments mean the newest second of footage is always
+            // almost in the buffer when the hotkey lands
+            segment_secs: 1,
             ffmpeg_path: String::new(),
             buffer_enabled: true,
             theme: "dark".to_string(),
             reduce_motion: false,
             first_run_done: false,
             autostart: false,
+            check_updates: true,
         }
     }
 }
@@ -188,6 +193,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn default_save_dir() -> PathBuf {

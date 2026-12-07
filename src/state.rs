@@ -30,6 +30,7 @@ pub enum AppEvent {
     PickedSaveDir(String),
     PickedSoundFile(String),
     PickedAppExes(Vec<String>),
+    UpdateReady(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -150,6 +151,7 @@ fn desired_target(settings: &Settings, fg: &Option<AppWindow>) -> crate::ffmpeg:
                 #[cfg(windows)]
                 return crate::ffmpeg::CaptureTarget::Window {
                     title: fg.title.clone(),
+                    crop: fg.crop.clone(),
                 };
                 #[cfg(not(windows))]
                 return crate::ffmpeg::CaptureTarget::Monitor {
@@ -162,14 +164,24 @@ fn desired_target(settings: &Settings, fg: &Option<AppWindow>) -> crate::ffmpeg:
         CaptureMode::Monitor => crate::ffmpeg::CaptureTarget::Monitor {
             index: settings.monitor_index,
         },
-        CaptureMode::SpecificWindow => crate::ffmpeg::CaptureTarget::Window {
-            title: settings.specific_window_title.clone(),
-        },
+        CaptureMode::SpecificWindow => {
+            // we only get a crop when that exact window is focused (the cheap
+            // single window probe), otherwise fall back to the gdi path
+            let crop = fg
+                .as_ref()
+                .filter(|w| w.title == settings.specific_window_title)
+                .and_then(|w| w.crop.clone());
+            crate::ffmpeg::CaptureTarget::Window {
+                title: settings.specific_window_title.clone(),
+                crop,
+            }
+        }
         CaptureMode::FocusedApp => match fg {
             Some(fg) => {
                 #[cfg(windows)]
                 return crate::ffmpeg::CaptureTarget::Window {
                     title: fg.title.clone(),
+                    crop: fg.crop.clone(),
                 };
                 #[cfg(not(windows))]
                 return crate::ffmpeg::CaptureTarget::Monitor {
@@ -202,7 +214,25 @@ fn friendly_save_err(e: String) -> String {
     }
 }
 
+/// one clip at a time. a double tap or a tray click while an encode is still
+/// running would just queue two encodes of the same footage, so skip instead.
+static CLIP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    if CLIP_BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("still saving the previous clip".into());
+    }
+    let result = perform_clip_inner(state, dur_requested);
+    CLIP_BUSY.store(false, Ordering::SeqCst);
+    trim_memory();
+    result
+}
+
+fn perform_clip_inner(state: &Arc<AppState>, dur_requested: f64) -> Result<String, String> {
     let settings = state.settings.lock().unwrap().clone();
     let app_name = state
         .fg
@@ -217,6 +247,19 @@ pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String,
         rec.clip_window(dur_requested)
             .ok_or_else(|| "no buffered video yet".to_string())?
     };
+
+    // play the sound the moment the key lands, not after the encode finishes.
+    // waiting for the save makes the clip feel slow even when it is not.
+    if settings.sound_enabled {
+        let _ = crate::sound::play(
+            if settings.sound_path.is_empty() {
+                None
+            } else {
+                Some(&settings.sound_path)
+            },
+            settings.sound_volume,
+        );
+    }
 
     let tmp = std::env::temp_dir().join("miclip-clip-audio");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -238,28 +281,23 @@ pub fn perform_clip(state: &Arc<AppState>, dur_requested: f64) -> Result<String,
             None => return Err("ffmpeg not found".to_string()),
         }
     };
+    let segments_have_audio = {
+        let rec = state.recorder.lock().unwrap();
+        rec.audio_in_segments
+    };
     let out = crate::recorder::encode_clip(
         &ffmpeg_path,
         &segments,
         &settings,
         dur,
         &wavs,
+        segments_have_audio,
         &save_dir,
         &base,
     )
     .map_err(friendly_save_err)?;
     let _ = std::fs::remove_dir_all(&tmp);
 
-    if settings.sound_enabled {
-        let _ = crate::sound::play(
-            if settings.sound_path.is_empty() {
-                None
-            } else {
-                Some(&settings.sound_path)
-            },
-            settings.sound_volume,
-        );
-    }
     let _ = state
         .events
         .send(AppEvent::ClipSaved(out.to_string_lossy().into_owned()));
@@ -368,6 +406,18 @@ pub fn status(state: &AppState) -> StatusInfo {
         hotkey: settings.hotkey,
         buffer_secs: settings.buffer_secs,
         trigger_mode: format!("{:?}", settings.trigger_mode).to_lowercase(),
+    }
+}
+
+/// hands idle pages back so the task manager number stays small. soft faults
+/// only, anything we actually use comes right back.
+pub fn trim_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, SetProcessWorkingSetSize,
+        };
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

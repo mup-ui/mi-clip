@@ -48,11 +48,14 @@ impl Pane {
     ];
 }
 
+#[derive(Clone)]
 struct Toast {
     msg: String,
     path: Option<String>,
     err: bool,
     sticky: bool,
+    /// (version, download url) for an update toast
+    install: Option<(String, String)>,
     born: Instant,
 }
 
@@ -78,6 +81,8 @@ pub struct MiclipApp {
     motion_applied: bool,
     last_pause_text: String,
     new_app_audio: String,
+    installing_update: bool,
+    last_ctx: Option<egui::Context>,
 }
 
 /// one background-loaded list. every list loads on its own thread so one slow
@@ -206,16 +211,22 @@ impl MiclipApp {
             motion_applied: !reduce,
             last_pause_text: String::new(),
             new_app_audio: String::new(),
+            installing_update: false,
+            last_ctx: None,
         };
         app.apply_theme(cc.egui_ctx.clone());
 
         // check for updates once in the background, quietly
-        {
+        if app.edit.check_updates {
             let st = app.state.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(15));
-                if let Ok(Some((v, url))) = crate::update::check() {
-                    let _ = st.events.send(AppEvent::UpdateAvailable(v, url));
+                match crate::update::check() {
+                    Ok(Some(r)) => {
+                        let _ = st.events.send(AppEvent::UpdateAvailable(r.version, r.page));
+                    }
+                    Ok(None) => {}
+                    Err(e) => crate::diag::log(&format!("update check failed: {}", e)),
                 }
             });
         }
@@ -229,11 +240,30 @@ impl MiclipApp {
         if self.theme_applied == self.edit.theme && self.motion_applied == !reduce {
             return;
         }
-        ctx.set_visuals(if dark {
+        let visuals = if dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
-        });
+        };
+        // mac users expect soft corners and a calm accent, keep the sharp
+        // flat look on windows and linux
+        #[cfg(target_os = "macos")]
+        {
+            let r = egui::Rounding::same(6.0);
+            visuals.window_rounding = r;
+            visuals.widgets.rounding = r;
+            visuals.menu_rounding = r;
+            let accent = if dark {
+                Color32::from_rgb(90, 150, 250)
+            } else {
+                Color32::from_rgb(30, 110, 240)
+            };
+            visuals.selection.bg_fill = accent;
+            visuals.selection.stroke = egui::Stroke::new(1.0, accent);
+            visuals.widgets.active.bg_fill = accent;
+            visuals.widgets.hovered.bg_fill = accent.gamma_multiply(0.35);
+        }
+        ctx.set_visuals(visuals);
         ctx.style_mut(|style| {
             style.animation_time = if reduce { 0.0 } else { 0.12 };
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -249,6 +279,7 @@ impl MiclipApp {
             path,
             err,
             sticky: err,
+            install: None,
             born: Instant::now(),
         });
     }
@@ -259,7 +290,54 @@ impl MiclipApp {
             path,
             err: false,
             sticky: true,
+            install: None,
             born: Instant::now(),
+        });
+    }
+
+    fn update_toast(&mut self, version: &str, url: &str) {
+        // windows and mac get a one click update, linux just gets the page
+        let install = if cfg!(all(unix, not(target_os = "macos"))) {
+            None
+        } else {
+            Some((version.to_string(), url.to_string()))
+        };
+        self.toasts.push(Toast {
+            msg: format!("miclip {} is out, you have {}", version, crate::update::CURRENT),
+            path: Some(url.to_string()),
+            err: false,
+            sticky: true,
+            install,
+            born: Instant::now(),
+        });
+    }
+
+    fn start_update(&mut self, version: String, url: String) {
+        if self.installing_update {
+            return;
+        }
+        self.installing_update = true;
+        self.toast(
+            format!("Downloading miclip {}...", version),
+            None,
+            false,
+        );
+        let st = self.state.clone();
+        std::thread::spawn(move || {
+            let release = crate::update::Release {
+                version,
+                page: format!("https://github.com/{}/releases/latest", crate::update::REPO),
+                asset_url: url,
+                asset_name: String::new(),
+            };
+            match crate::update::download(&release) {
+                Ok(path) => {
+                    let _ = st.events.send(AppEvent::UpdateReady(path.to_string_lossy().into_owned()));
+                }
+                Err(e) => {
+                    let _ = st.events.send(AppEvent::UpdateFailed(e));
+                }
+            }
         });
     }
 
@@ -334,7 +412,7 @@ impl MiclipApp {
         };
         if self.last_pause_text != want {
             if let Some(tray) = self.tray.as_ref() {
-                tray.pause_item.set_text(want.clone());
+                tray.set_pause_text(&want);
             }
             self.last_pause_text = want;
         }
@@ -355,20 +433,37 @@ impl MiclipApp {
                     }
                 }
                 AppEvent::UpdateAvailable(version, url) => {
-                    self.sticky_toast(
-                        format!(
-                            "miclip {} is out, you have {}",
-                            version,
-                            crate::update::CURRENT
-                        ),
-                        Some(url),
-                    );
+                    self.update_toast(&version, &url);
                 }
                 AppEvent::UpdateUpToDate => {
                     self.toast("You're on the latest version", None, false);
                 }
                 AppEvent::UpdateFailed(e) => {
-                    self.toast(format!("Update check failed: {}", e), None, true);
+                    self.installing_update = false;
+                    self.toast(
+                        format!("Update check failed: {}. Needs a direct connection to api.github.com.", e),
+                        None,
+                        true,
+                    );
+                }
+                AppEvent::UpdateReady(path) => {
+                    let p = std::path::PathBuf::from(&path);
+                    match crate::update::run_installer(&p) {
+                        Ok(()) => {
+                            self.installing_update = false;
+                            // the installer takes over from here
+                            self.state
+                                .quitting
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(ctx) = self.last_ctx.clone() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        Err(e) => {
+                            self.installing_update = false;
+                            self.toast(format!("Could not start the update: {}", e), None, true);
+                        }
+                    }
                 }
                 AppEvent::PickedSaveDir(dir) => {
                     self.edit.save_dir = dir;
@@ -455,7 +550,9 @@ impl MiclipApp {
         let dur = self.edit.buffer_secs as f64;
         std::thread::spawn(move || {
             if let Err(e) = state::perform_clip(&st, dur) {
-                let _ = st.events.send(AppEvent::ClipFailed(e));
+                if e != "still saving the previous clip" {
+                    let _ = st.events.send(AppEvent::ClipFailed(e));
+                }
             }
         });
     }
@@ -590,6 +687,7 @@ fn dot(ui: &mut Ui, color: Color32) {
 
 impl eframe::App for MiclipApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.last_ctx = Some(ctx.clone());
         self.apply_theme(ctx.clone());
         self.poll_lists();
         self.handle_tray(ctx);
@@ -1065,6 +1163,17 @@ impl MiclipApp {
                     });
             });
         }
+        if state::platform_name() == "linux" {
+            ui.label(
+                RichText::new("System sound on Linux is captured from the pulse/pipewire monitor of your default output, so keep pactl installed. Mic recording works out of the box.")
+                    .weak()
+                    .small(),
+            );
+            ui.add_space(6.0);
+        }
+        if state::platform_name() != "windows" {
+            return;
+        }
         section(ui, "App audio (Windows)");
         ui.label(
             RichText::new("Record sound from only these apps instead of the whole system. Tick them from the list, no typing needed.")
@@ -1452,14 +1561,19 @@ impl MiclipApp {
             );
         });
         section(ui, "Updates");
+        row(ui, "Check automatically", |ui| {
+            if ui.checkbox(&mut self.edit.check_updates, "").changed() {
+                self.dirty = true;
+            }
+        });
         row(ui, "Current version", |ui| {
             ui.label(crate::update::CURRENT);
             if ui.button("Check for updates").clicked() {
                 self.toast("Checking...", None, false);
                 let st = self.state.clone();
                 std::thread::spawn(move || match crate::update::check() {
-                    Ok(Some((v, url))) => {
-                        let _ = st.events.send(AppEvent::UpdateAvailable(v, url));
+                    Ok(Some(r)) => {
+                        let _ = st.events.send(AppEvent::UpdateAvailable(r.version, r.page));
                     }
                     Ok(None) => {
                         let _ = st.events.send(AppEvent::UpdateUpToDate);
@@ -1520,31 +1634,39 @@ impl MiclipApp {
             return;
         }
         let mut open_url: Option<String> = None;
+        let mut install: Option<(String, String)> = None;
         let mut dismiss: Option<usize> = None;
         egui::Area::new(egui::Id::new("toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
             .show(ctx, |ui| {
-                let toasts: Vec<(usize, String, Option<String>, bool, bool)> = self
-                    .toasts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| (i, t.msg.clone(), t.path.clone(), t.err, t.sticky))
-                    .collect();
-                for (i, msg, path, err, sticky) in toasts {
+                let toasts: Vec<Toast> = self.toasts.clone();
+                for (i, t) in toasts.iter().enumerate() {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(200.0);
-                        ui.label(if err {
-                            RichText::new(&msg).color(Color32::from_rgb(229, 72, 77))
+                        ui.label(if t.err {
+                            RichText::new(&t.msg).color(Color32::from_rgb(229, 72, 77))
                         } else {
-                            RichText::new(&msg)
+                            RichText::new(&t.msg)
                         });
-                        if let Some(p) = &path {
+                        if let Some(p) = &t.path {
                             ui.label(RichText::new(p).weak().small());
                         }
-                        if sticky {
+                        if t.sticky {
                             ui.horizontal(|ui| {
-                                if path.is_some() && ui.small_button("Open page").clicked() {
-                                    open_url = path.clone();
+                                if let Some((v, u)) = &t.install {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Install update").strong(),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        install = Some((v.clone(), u.clone()));
+                                    }
+                                }
+                                if t.path.is_some() && ui.small_button("Open page").clicked() {
+                                    open_url = t.path.clone();
                                 }
                                 if ui.small_button("Dismiss").clicked() {
                                     dismiss = Some(i);
@@ -1554,6 +1676,9 @@ impl MiclipApp {
                     });
                 }
             });
+        if let Some((v, u)) = install {
+            self.start_update(v, u);
+        }
         if let Some(u) = open_url {
             std::thread::spawn(move || {
                 let _ = open::that(u);

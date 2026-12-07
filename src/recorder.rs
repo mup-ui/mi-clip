@@ -23,6 +23,9 @@ pub struct Recorder {
     fingerprint: String,
     seg_secs: f64,
     last_was_ddagrab: bool,
+    /// true when the running recorder already muxes system audio into the
+    /// segments (linux pulse monitor), so clips can copy audio from them
+    pub audio_in_segments: bool,
     pub last_error: Option<String>,
 }
 
@@ -36,6 +39,7 @@ impl Recorder {
             fingerprint: String::new(),
             seg_secs: 2.0,
             last_was_ddagrab: false,
+            audio_in_segments: false,
             last_error: None,
         }
     }
@@ -123,7 +127,44 @@ impl Recorder {
         ];
         args.extend(ffmpeg::video_input_args(settings, target));
         self.last_was_ddagrab = args.iter().any(|a| a.contains("ddagrab"));
+
+        // linux: read the pulse monitor into the same recording so the
+        // segments carry system sound and clips get it for free
+        let audio_input: Option<String> = None;
+        #[cfg(target_os = "linux")]
+        if settings.system_audio {
+            match ffmpeg::pulse_monitor_source() {
+                Some(src) => {
+                    args.push("-f".into());
+                    args.push("pulse".into());
+                    args.push("-fragment_size".into());
+                    args.push("2048".into());
+                    args.push("-i".into());
+                    args.push(src);
+                    audio_input = Some("1:a".into());
+                }
+                None => {
+                    crate::diag::log("no pulse monitor source found, recording without system audio");
+                }
+            }
+        }
+        self.audio_in_segments = audio_input.is_some();
+
+        // with two inputs the default stream mapping gets unpredictable, so
+        // always map explicitly and run the video filters as a named graph
+        args.push("-map".into());
+        args.push("0:v".into());
+        if let Some(a) = &audio_input {
+            args.push("-map".into());
+            args.push(a.clone());
+        }
         args.extend(ffmpeg::encoder_args(&self.ffmpeg, settings));
+        if audio_input.is_some() {
+            args.push("-c:a".into());
+            args.push("aac".into());
+            args.push("-b:a".into());
+            args.push(format!("{}k", settings.audio_bitrate_kbps));
+        }
         args.push("-threads".into());
         args.push("3".into());
         args.extend(ffmpeg::segment_args(settings, &self.seg_dir));
@@ -202,6 +243,7 @@ pub fn encode_clip(
     settings: &Settings,
     dur_secs: f64,
     audio_wavs: &[PathBuf],
+    segments_have_audio: bool,
     save_dir: &Path,
     base_name: &str,
 ) -> Result<PathBuf, String> {
@@ -276,6 +318,12 @@ pub fn encode_clip(
                 args.push("-b:a".into());
                 args.push(format!("{}k", settings.audio_bitrate_kbps));
             }
+        } else if segments_have_audio {
+            // linux: system audio is already muxed into the segments
+            args.push("-map".into());
+            args.push("0:a:0".into());
+            args.push("-c:a".into());
+            args.push("copy".into());
         }
         if settings.precise_trim {
             args.extend(ffmpeg::encoder_args(ffmpeg, settings));
@@ -283,7 +331,7 @@ pub fn encode_clip(
             args.push("-c:v".into());
             args.push("copy".into());
         }
-        if audio_wavs.is_empty() && settings.precise_trim {
+        if audio_wavs.is_empty() && !segments_have_audio && settings.precise_trim {
             args.push("-an".into());
         }
         args.push("-movflags".into());

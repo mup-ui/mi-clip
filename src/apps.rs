@@ -11,12 +11,32 @@ pub struct MonitorInfo {
     pub is_primary: bool,
 }
 
+/// the part of a window that sticks out on its monitor, in pixels relative to
+/// that monitor's top left. used to crop a whole monitor capture down to the
+/// window so window capture never needs gdi (gdi grabs make the mouse flicker
+/// on some machines, desktop duplication does not).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Crop {
+    pub monitor_index: usize,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Crop {
+    pub fn is_usable(&self) -> bool {
+        self.width >= 16 && self.height >= 16
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AppWindow {
     pub app: String,
     pub title: String,
     pub is_focused: bool,
     pub monitor_index: usize,
+    pub crop: Option<Crop>,
 }
 
 pub fn xcap_monitors() -> Vec<MonitorInfo> {
@@ -208,17 +228,47 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
             return None;
         }
         let mut rect = RECT::default();
-        let center = unsafe { GetWindowRect(hwnd, &mut rect) }
-            .ok()
-            .map(|_| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
+        let got_rect = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+        let center = got_rect.then(|| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
         let monitor_index = center
             .map(|(x, y)| monitor_index_for_point(x, y, monitors))
             .unwrap_or(0);
+        let crop = if got_rect {
+            crop_for_monitor(monitors.get(monitor_index), &rect, monitor_index)
+        } else {
+            None
+        };
         Some(AppWindow {
             app,
             title,
             is_focused: focused,
             monitor_index,
+            crop,
+        })
+    }
+
+    fn crop_for_monitor(
+        monitor: Option<&super::MonitorInfo>,
+        rect: &RECT,
+        monitor_index: usize,
+    ) -> Option<super::Crop> {
+        let m = monitor?;
+        if m.width == 0 || m.height == 0 {
+            return None;
+        }
+        let x = (rect.left - m.x).max(0) as u32;
+        let y = (rect.top - m.y).max(0) as u32;
+        let right = (rect.right - m.x).min(m.width as i32).max(0) as u32;
+        let bottom = (rect.bottom - m.y).min(m.height as i32).max(0) as u32;
+        if right <= x || bottom <= y {
+            return None;
+        }
+        Some(super::Crop {
+            monitor_index,
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
         })
     }
 
@@ -301,6 +351,7 @@ mod imp {
                 title,
                 is_focused,
                 monitor_index,
+                crop: None,
             });
         }
         out

@@ -70,7 +70,11 @@ fn main() {
         let st = state.clone();
         match hotkey::spawn_thread(state.settings.clone(), move |dur| {
             if let Err(e) = state::perform_clip(&st, dur) {
-                let _ = st.events.send(state::AppEvent::ClipFailed(e));
+                // a second tap while the previous clip is still saving is not
+                // an error worth a toast
+                if e != "still saving the previous clip" {
+                    let _ = st.events.send(state::AppEvent::ClipFailed(e));
+                }
             }
         }) {
             Ok(handle) => {
@@ -100,6 +104,13 @@ fn main() {
         }
     });
     diag::log("setup complete");
+    state::trim_memory();
+    {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            state::trim_memory();
+        });
+    }
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([900.0, 640.0])

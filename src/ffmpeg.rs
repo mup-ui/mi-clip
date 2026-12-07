@@ -21,14 +21,30 @@ pub fn disable_ddagrab() {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureTarget {
     Monitor { index: usize },
-    Window { title: String },
+    Window {
+        title: String,
+        /// present on windows when the window sits fully on a known monitor:
+        /// lets us capture the whole monitor with desktop duplication and crop
+        /// down to the window, which avoids the gdi mouse flicker
+        crop: Option<crate::apps::Crop>,
+    },
 }
 
 impl CaptureTarget {
     pub fn key(&self) -> String {
         match self {
             CaptureTarget::Monitor { index } => format!("monitor:{}", index),
-            CaptureTarget::Window { title } => format!("window:{}", title),
+            CaptureTarget::Window { title, crop } => {
+                format!("window:{}|{:?}", title, crop)
+            }
+        }
+    }
+
+    /// which monitor to point ddagrab at, for either target kind
+    fn ddagrab_output(&self) -> Option<usize> {
+        match self {
+            CaptureTarget::Monitor { index } => Some(*index),
+            CaptureTarget::Window { crop, .. } => crop.as_ref().map(|c| c.monitor_index),
         }
     }
 }
@@ -194,12 +210,10 @@ pub fn video_input_args(settings: &Settings, target: &CaptureTarget) -> Vec<Stri
     let mut filters: Vec<String> = Vec::new();
     let fps = settings.fps.to_string();
     if cfg!(windows) {
-        if matches!(target, CaptureTarget::Monitor { .. }) && ddagrab_ok() {
-            // desktop duplication: captures straight on the gpu, no flicker
-            let idx = match target {
-                CaptureTarget::Monitor { index } => *index,
-                _ => 0,
-            };
+        if target.ddagrab_output().is_some() && ddagrab_ok() {
+            // desktop duplication: captures straight on the gpu, no flicker.
+            // window capture rides the same path and crops to the window.
+            let idx = target.ddagrab_output().unwrap_or(0);
             args.push("-f".into());
             args.push("lavfi".into());
             args.push("-i".into());
@@ -211,6 +225,17 @@ pub fn video_input_args(settings: &Settings, target: &CaptureTarget) -> Vec<Stri
             ));
             filters.push("hwdownload".into());
             filters.push("format=bgra".into());
+            if let CaptureTarget::Window {
+                crop: Some(c), ..
+            } = target
+            {
+                if c.is_usable() {
+                    filters.push(format!(
+                        "crop={}:{}:{}:{}",
+                        c.width, c.height, c.x, c.y
+                    ));
+                }
+            }
         } else {
             args.push("-f".into());
             args.push("gdigrab".into());
@@ -233,7 +258,7 @@ pub fn video_input_args(settings: &Settings, target: &CaptureTarget) -> Vec<Stri
                     args.push("-i".into());
                     args.push("desktop".into());
                 }
-                CaptureTarget::Window { title } => {
+                CaptureTarget::Window { title, .. } => {
                     args.push("-i".into());
                     args.push(format!("title={}", title));
                 }
@@ -257,9 +282,22 @@ pub fn video_input_args(settings: &Settings, target: &CaptureTarget) -> Vec<Stri
         args.push("x11grab".into());
         args.push("-framerate".into());
         args.push(fps);
-        args.push("-i".into());
+        args.push("-draw_mouse".into());
+        args.push(if settings.draw_mouse { "1" } else { "0" }.into());
         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        args.push(display);
+        let mut input = display.clone();
+        if let CaptureTarget::Monitor { index } = target {
+            // grab just this monitor instead of the whole root window
+            if let Some(m) = crate::apps::monitors().into_iter().nth(*index) {
+                if m.width > 0 {
+                    args.push("-video_size".into());
+                    args.push(format!("{}x{}", m.width, m.height));
+                    input = format!("{}+{},{}", display, m.x, m.y);
+                }
+            }
+        }
+        args.push("-i".into());
+        args.push(input);
     }
 
     if settings.scale_percent > 0 && settings.scale_percent != 100 {
@@ -294,4 +332,39 @@ pub fn segment_args(settings: &Settings, seg_dir: &Path) -> Vec<String> {
             .to_string_lossy()
             .into_owned(),
     ]
+}
+
+/// on linux the system sound loopback is the pulse/pipewire monitor source of
+/// the default sink. ffmpeg can read it directly, so the buffer recorder muxes
+/// it straight into the segments and clips carry system audio with no extra
+/// plumbing.
+#[cfg(target_os = "linux")]
+pub fn pulse_monitor_source() -> Option<String> {
+    let out = Command::new("pactl")
+        .args(["get-default-sink"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let monitor = format!("{}.monitor", sink);
+    let sources = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&sources.stdout);
+    let mut any_monitor = None;
+    for line in text.lines() {
+        let Some(name) = line.split('\t').nth(1) else {
+            continue;
+        };
+        if name == monitor {
+            return Some(monitor);
+        }
+        if name.ends_with(".monitor") && any_monitor.is_none() {
+            any_monitor = Some(name.to_string());
+        }
+    }
+    any_monitor
 }

@@ -172,8 +172,42 @@ jobs:
           name: macos
           path: miclip_*_universal.dmg
 
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libglib2.0-dev libasound2-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libssl-dev
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        run: |
+          mkdir -p staging
+          cp target/release/miclip staging/
+          cp README.md staging/ 2>/dev/null || true
+          tar -czf miclip-linux-x64.tar.gz -C staging miclip README.md
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: miclip-linux-x64.tar.gz
+
   release:
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
